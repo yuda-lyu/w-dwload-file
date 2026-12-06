@@ -6,7 +6,8 @@ import crypto from 'crypto'
 import assert from 'assert'
 import axios from 'axios'
 import { fileURLToPath } from 'url'
-import { startSampleServer, isolateExternal, ISOLATE_KEYS, SAMPLE } from './tools/sampleServer.mjs'
+import zlib from 'zlib'
+import { startSampleServer, isolateExternal, ISOLATE_KEYS, SAMPLE, GZIP, CUT, GATE } from './tools/sampleServer.mjs'
 
 
 //本機樣本服務(規則帳本R1)之自身測試: 樣本逐位元同原檔、服務只綁127.0.0.1並記錄請求、isolateExternal令axios之對外請求即失敗
@@ -25,6 +26,23 @@ function request(url, method = 'GET') {
         })
         req.on('error', reject)
         req.end()
+    })
+}
+
+
+//以node之http取回應之原始樣貌(含傳輸中斷之情形): resolve為{ status, headers, body, complete, error }; complete為回應是否完整結束, error為回應中途之錯誤(無則null)
+function rawGet(url, opt = {}) {
+    return new Promise((resolve, reject) => {
+        let req = http.get(url, opt, (res) => {
+            let chunks = []
+            let error = null
+            res.on('data', (c) => chunks.push(c))
+            res.on('error', (e) => {
+                error = e
+            })
+            res.on('close', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks), complete: res.complete, error }))
+        })
+        req.on('error', reject)
     })
 }
 
@@ -104,6 +122,125 @@ describe('sampleServer', function() {
                 'POST /video/aigen.mp4 405',
                 'GET /video/aigen.mp4 200',
             ])
+        }
+        finally {
+            await srv.close()
+        }
+    })
+
+    it('serves the defect-reproduction routes (規則帳本R2): chunked without length, gzip, redirects, fixed status, sized bytes', async function() {
+        let srv = await startSampleServer()
+        try {
+
+            //分塊傳輸: 無Content-Length, 內容逐位元同樣本
+            let a = await rawGet(srv.urls.nolen)
+            assert.strict.deepEqual([a.status, a.headers['content-length'], a.headers['transfer-encoding'], a.complete], [200, undefined, 'chunked', true])
+            assert.strict.deepEqual(crypto.createHash('sha256').update(a.body).digest('hex'), SAMPLE.sha256)
+
+            //gzip: Content-Encoding為gzip, Content-Length為壓縮後大小(遠小於解壓後), 解壓後為GZIP樣本
+            let g = await rawGet(srv.urls.gzip)
+            assert.strict.deepEqual([g.status, g.headers['content-encoding'], g.headers['content-length']], [200, 'gzip', String(g.body.length)])
+            assert.ok(g.body.length < GZIP.size / 10, `gz=${g.body.length}`)
+            let plain = zlib.gunzipSync(g.body)
+            assert.strict.deepEqual(plain.length, GZIP.size)
+            assert.strict.deepEqual(crypto.createHash('sha256').update(plain).digest('hex'), GZIP.sha256)
+
+            //轉址: 302帶本文與Location; hop(n)逐次轉址, 末次轉至樣本; 超出範圍為404
+            let r = await rawGet(srv.urls.redirect)
+            assert.strict.deepEqual([r.status, r.headers['location'], r.body.toString()], [302, SAMPLE.path, 'moved'])
+            let h2 = await rawGet(srv.urls.hop(2))
+            let h1 = await rawGet(srv.urls.hop(1))
+            let h0 = await rawGet(srv.urls.hop(0))
+            let h51 = await rawGet(srv.urls.hop(51))
+            assert.strict.deepEqual([h2.status, h2.headers['location']], [302, '/hop/1'])
+            assert.strict.deepEqual([h1.status, h1.headers['location']], [302, SAMPLE.path])
+            assert.strict.deepEqual([h0.status, h51.status], [404, 404])
+
+            //固定狀態碼: 200~599, 本文為'status <碼>'; 範圍外為404
+            let s299 = await rawGet(srv.urls.status(299))
+            let s304 = await rawGet(srv.urls.status(304))
+            let s199 = await rawGet(srv.urls.status(199))
+            assert.strict.deepEqual([s299.status, s299.body.toString()], [299, 'status 299'])
+            assert.strict.deepEqual([s304.status, s304.headers['location']], [304, undefined])
+            assert.strict.deepEqual(s199.status, 404)
+
+            //指定長度: n個'a'並宣告Content-Length; 超過上限為404
+            let b3 = await rawGet(srv.urls.bytes(3))
+            let b0 = await rawGet(srv.urls.bytes(0))
+            let bBig = await rawGet(srv.urls.bytes(1024 * 1024 + 1))
+            assert.strict.deepEqual([b3.headers['content-length'], b3.body.toString(), b0.headers['content-length'], b0.body.length, bBig.status], ['3', 'aaa', '0', 0, 404])
+
+            //請求紀錄含請求標頭
+            let withHeader = await rawGet(srv.urls.bytes(1), { headers: { 'X-Probe': 'v1' } })
+            assert.strict.deepEqual(withHeader.status, 200)
+            assert.strict.deepEqual(srv.requests[srv.requests.length - 1].headers['x-probe'], 'v1')
+
+        }
+        finally {
+            await srv.close()
+        }
+    })
+
+    it('cut routes close the connection after CUT.pieces pieces (declared length or chunked)', async function() {
+        let srv = await startSampleServer()
+        try {
+            for (let [url, withLength] of [[srv.urls.cut, true], [srv.urls.cutChunked, false]]) {
+                let c = await rawGet(url)
+                assert.strict.deepEqual(c.status, 200)
+                assert.strict.deepEqual(c.headers['content-length'], withLength ? String(SAMPLE.size) : undefined)
+                assert.strict.deepEqual(c.complete, false, `${url} should be incomplete`)
+                assert.strict.deepEqual(c.body.length, CUT.pieces * SAMPLE.pieceSize)
+                assert.ok(c.body.equals(fs.readFileSync(path.join(dirTest, 'fixtures', 'aigen.mp4')).subarray(0, c.body.length)), 'the received part should be the head of the sample')
+            }
+        }
+        finally {
+            await srv.close()
+        }
+    })
+
+    it('gate route pauses after GATE.pieces pieces until released, and close() releases a pending gate', async function() {
+        let srv = await startSampleServer()
+        try {
+
+            //放行後完整送出
+            let gate = srv.armGate()
+            let pm = rawGet(srv.urls.gate)
+            await gate.reached
+            gate.release()
+            let g = await pm
+            assert.strict.deepEqual([g.status, g.complete], [200, true])
+            assert.strict.deepEqual(crypto.createHash('sha256').update(g.body).digest('hex'), SAMPLE.sha256)
+
+            //放行並送完後, closed落定
+            assert.strict.deepEqual(await gate.closed, undefined)
+
+            //未放行時用戶端自行中斷連線: closed落定(回應之close事件), 而閘門仍未放行
+            let gateAbort = srv.armGate()
+            let reqAbort = http.get(srv.urls.gate, (res) => {
+                res.on('error', () => {})
+                res.resume()
+            })
+            reqAbort.on('error', () => {})
+            await gateAbort.reached
+            let state = await Promise.race([gateAbort.closed.then(() => 'closed'), new Promise((resolve) => setTimeout(() => resolve('open'), 300))])
+            assert.strict.deepEqual(state, 'open', 'closed should not settle while the client is still connected')
+            reqAbort.destroy()
+            assert.strict.deepEqual(await gateAbort.closed, undefined)
+            gateAbort.release()
+
+            //未備妥閘門時不等待
+            let g2 = await rawGet(srv.urls.gate)
+            assert.strict.deepEqual(g2.complete, true)
+            assert.strict.deepEqual(g2.body.length, SAMPLE.size)
+            assert.ok(GATE.pieces * SAMPLE.pieceSize < SAMPLE.size)
+
+            //備妥而未放行: 前段已送出、尚未結束; close()放行閘門並關閉連線(不懸置), 用戶端收到之回應不完整
+            let gate3 = srv.armGate()
+            let pm3 = rawGet(srv.urls.gate).catch((e) => e)
+            await gate3.reached
+            await srv.close()
+            let c = await pm3
+            assert.ok(c instanceof Error || c.complete === false, 'the paused response should end incomplete when the server closes')
         }
         finally {
             await srv.close()

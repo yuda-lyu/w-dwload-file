@@ -5,6 +5,7 @@ import assert from 'assert'
 import { fileURLToPath } from 'url'
 import WDwloadFile from '../src/WDwloadFile.mjs'
 import { startSampleServer, isolateExternal, SAMPLE } from './tools/sampleServer.mjs'
+import { errText } from './tools/errText.mjs'
 
 
 function isWindows() {
@@ -70,9 +71,16 @@ describe('WDwloadFile', function() {
 
         //WDwloadFile
         let t0 = Date.now()
-        let r = await WDwloadFile(url, fp, {
-            funProg,
-        })
+        let r = null
+        try {
+            r = await WDwloadFile(url, fp, {
+                funProg,
+            })
+        }
+        catch (err) {
+            //非預期之reject改丟摘要文字(axios之錯誤物件含循環結構, 會使json報告消失), 見tools/errText.mjs
+            throw new Error(`WDwloadFile rejected: ${errText(err)}`)
+        }
         let ms = Date.now() - t0
 
         //buf

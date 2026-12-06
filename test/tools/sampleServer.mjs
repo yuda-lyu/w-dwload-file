@@ -1,5 +1,6 @@
 import fs from 'fs'
 import http from 'http'
+import zlib from 'zlib'
 import path from 'path'
 import { fileURLToPath } from 'url'
 
@@ -7,6 +8,7 @@ import { fileURLToPath } from 'url'
 //測試樣本之本機供應(規則帳本R1): 測試不再於執行時自jsDelivr下載樣本, 改由本檔之HTTP服務(只綁127.0.0.1, 埠由作業系統配發)供應
 //樣本即w-demores之res/video/aigen.mp4(存於test/fixtures/aigen.mp4, 與jsDelivr上之檔逐位元相同, 2026-11-25以sha256核對)
 //未知路徑一律404並記入requests, 使新增之外部依賴在測試中現形
+//另供應下載缺陷(規則帳本R2)之重現路徑(皆只綁本機): 無Content-Length之分塊回應、gzip回應、轉址、固定狀態碼、傳輸中斷線、傳輸中暫停(閘門)、指定長度之位元組
 let dirTest = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 let fpSample = path.join(dirTest, 'fixtures', 'aigen.mp4')
 
@@ -18,18 +20,86 @@ let SAMPLE = {
     pieceSize: 16 * 1024, //GET時每塊送出之位元組數
 }
 
+//GZIP樣本: 1 MiB之固定樣式(位元組值為索引除以256之餘數), 以gzip壓縮後傳送(壓縮後約4 KB, 解壓後遠大於Content-Length)
+let GZIP = {
+    path: '/gzip/pattern.bin',
+    size: 1024 * 1024,
+    sha256: 'fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83',
+}
+
+//CUT: 傳輸中斷線之路徑, 送出前CUT.pieces塊(每塊SAMPLE.pieceSize位元組)後關閉連線; withLength為true者宣告完整之Content-Length, false者為分塊傳輸
+let CUT = {
+    pieces: 3,
+    pieceGapMs: 20, //每塊送出後之間隔毫秒數
+    pathLength: '/cut/aigen.mp4',
+    pathChunked: '/cut-chunked/aigen.mp4',
+}
+
+//GATE: 傳輸中暫停之路徑, 送出前GATE.pieces塊後等待閘門放行(宣告完整之Content-Length)
+let GATE = {
+    pieces: 3,
+    path: '/gate/aigen.mp4',
+}
+
+//其他路徑之前綴: /nolen/aigen.mp4(分塊、無Content-Length)、/redirect/aigen.mp4(302轉至樣本)、/hop/<n>(轉址n次後為樣本)、/status/<碼>(固定狀態碼與本文)、/bytes/<n>(n個位元組'a'並宣告Content-Length)
+let PATHS = {
+    nolen: '/nolen/aigen.mp4',
+    redirect: '/redirect/aigen.mp4',
+    hop: '/hop/',
+    status: '/status/',
+    bytes: '/bytes/',
+}
+
 
 /**
  * startSampleServer, 啟動本機樣本服務
  *
- * @returns {Promise} resolve為{ origin, host(實際綁定位址), urls: { mp4 }, requests, close }; requests為[{ method, url, status }]之同一陣列(就地增加); close()為Promise, 關閉並等連線結束
+ * @returns {Promise} resolve為{ origin, host(實際綁定位址), urls: { mp4, nolen, gzip, redirect, cut, cutChunked, gate, hop(n), status(code), bytes(n) }, requests, armGate, close }; requests為[{ method, url, status, headers }]之同一陣列(就地增加, headers為收到之請求標頭); armGate()回傳{ reached(Promise: 已送出前段且等待放行), release(), closed(Promise: 該gate回應已結束或對端已中斷連線) }, 供下一個gate請求使用(未備妥時gate請求不等待); close()為Promise, 放行全部閘門、關閉並等連線結束(含保持連線者)
  */
 function startSampleServer() {
     let requests = []
     let sample = fs.readFileSync(fpSample)
 
+    //pattern, GZIP樣本之原內容與壓縮後內容
+    let pattern = Buffer.allocUnsafe(GZIP.size)
+    for (let i = 0; i < pattern.length; i++) {
+        pattern[i] = i % 256
+    }
+    let patternGz = zlib.gzipSync(pattern)
+
+    //gates, 已備妥或等待中之閘門
+    let armed = null
+    let gates = []
+    let armGate = () => {
+        let release = null
+        let reach = null
+        let markClosed = null
+        let reached = new Promise((resolve) => {
+            reach = resolve
+        })
+        let released = new Promise((resolve) => {
+            release = resolve
+        })
+        let closed = new Promise((resolve) => {
+            markClosed = resolve
+        })
+        let g = { reached, released, closed, reach, release, markClosed }
+        gates.push(g)
+        armed = g
+        return { reached, release, closed }
+    }
+
+    //piece, 取第i塊樣本
+    let piece = (i) => sample.subarray(i * SAMPLE.pieceSize, (i + 1) * SAMPLE.pieceSize)
+    let nPieces = Math.ceil(sample.length / SAMPLE.pieceSize)
+
+    //writeAsync, 寫入一塊並等寫出完成
+    let writeAsync = (res, buf) => new Promise((resolve) => {
+        res.write(buf, resolve)
+    })
+
     let server = http.createServer(async(req, res) => {
-        let rec = { method: req.method, url: req.url, status: 0 }
+        let rec = { method: req.method, url: req.url, status: 0, headers: req.headers }
         requests.push(rec)
         let send = (status, headers, body) => {
             rec.status = status
@@ -54,11 +124,99 @@ function startSampleServer() {
             }
             return res.end()
         }
+
+        //無Content-Length: 內容同樣本, 以分塊傳輸送出
+        if (pathname === PATHS.nolen) {
+            rec.status = 200
+            res.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Type': 'video/mp4' })
+            for (let i = 0; i < nPieces; i++) {
+                res.write(piece(i))
+                await new Promise((resolve) => setImmediate(resolve))
+            }
+            return res.end()
+        }
+
+        //gzip: Content-Encoding為gzip, Content-Length為壓縮後大小
+        if (pathname === GZIP.path) {
+            return send(200, { 'Content-Type': 'application/octet-stream', 'Content-Encoding': 'gzip', 'Content-Length': patternGz.length }, patternGz)
+        }
+
+        //轉址: 302轉至樣本(帶本文)
+        if (pathname === PATHS.redirect) {
+            return send(302, { 'Content-Type': 'text/plain', 'Location': SAMPLE.path }, 'moved')
+        }
+
+        //轉址n次(n為1至50)後為樣本: /hop/1轉至樣本, /hop/n轉至/hop/(n-1)
+        if (pathname.startsWith(PATHS.hop)) {
+            let n = Number(pathname.slice(PATHS.hop.length))
+            if (Number.isInteger(n) && n >= 1 && n <= 50) {
+                return send(302, { 'Content-Type': 'text/plain', 'Location': n === 1 ? SAMPLE.path : `${PATHS.hop}${n - 1}` }, 'moved')
+            }
+        }
+
+        //固定狀態碼(無Location), 本文為'status <碼>'
+        if (pathname.startsWith(PATHS.status)) {
+            let code = Number(pathname.slice(PATHS.status.length))
+            if (Number.isInteger(code) && code >= 200 && code <= 599) {
+                return send(code, { 'Content-Type': 'text/plain' }, `status ${code}`)
+            }
+        }
+
+        //n個位元組'a', 宣告Content-Length
+        if (pathname.startsWith(PATHS.bytes)) {
+            let n = Number(pathname.slice(PATHS.bytes.length))
+            if (Number.isInteger(n) && n >= 0 && n <= 1024 * 1024) {
+                return send(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': n }, Buffer.alloc(n, 0x61))
+            }
+        }
+
+        //傳輸中斷線: 送出前CUT.pieces塊後關閉連線(宣告完整之Content-Length者, 對端收到之位元組不足; 分塊傳輸者, 缺結尾區塊)
+        if (pathname === CUT.pathLength || pathname === CUT.pathChunked) {
+            rec.status = 200
+            let headers = { 'Cache-Control': 'no-store', 'Content-Type': 'video/mp4' }
+            if (pathname === CUT.pathLength) {
+                headers['Content-Length'] = sample.length
+            }
+            res.writeHead(200, headers)
+            for (let i = 0; i < CUT.pieces; i++) {
+                await writeAsync(res, piece(i))
+                await new Promise((resolve) => setTimeout(resolve, CUT.pieceGapMs)) //各塊分開送達, 使用戶端分多次收到(進度回報之節流才有尾端呼叫可排程)
+            }
+            res.socket.destroy()
+            return
+        }
+
+        //傳輸中暫停: 送出前GATE.pieces塊後等待閘門放行, 再送出其餘
+        if (pathname === GATE.path) {
+            rec.status = 200
+            let g = armed
+            armed = null
+            if (g !== null) {
+                res.once('close', g.markClosed) //回應結束或對端中斷連線時, closed落定
+            }
+            res.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Type': 'video/mp4', 'Content-Length': sample.length })
+            for (let i = 0; i < GATE.pieces; i++) {
+                await writeAsync(res, piece(i))
+            }
+            if (g !== null) {
+                g.reach()
+                await g.released
+            }
+            for (let i = GATE.pieces; i < nPieces; i++) {
+                res.write(piece(i))
+                await new Promise((resolve) => setImmediate(resolve))
+            }
+            return res.end()
+        }
+
         return send(404, { 'Content-Type': 'text/plain' }, 'not found')
     })
 
-    //closeServer, 關閉服務並等連線結束(含保持連線者)
+    //closeServer, 放行全部閘門(使等待中之請求結束), 關閉服務並等連線結束(含保持連線者)
     let closeServer = () => {
+        for (let g of gates) {
+            g.release()
+        }
         return new Promise((resolve) => {
             server.close(() => {
                 resolve()
@@ -75,8 +233,20 @@ function startSampleServer() {
             resolve({
                 origin,
                 host: addr.address, //實際綁定之位址(須為127.0.0.1)
-                urls: { mp4: `${origin}${SAMPLE.path}` },
+                urls: {
+                    mp4: `${origin}${SAMPLE.path}`,
+                    nolen: `${origin}${PATHS.nolen}`,
+                    gzip: `${origin}${GZIP.path}`,
+                    redirect: `${origin}${PATHS.redirect}`,
+                    cut: `${origin}${CUT.pathLength}`,
+                    cutChunked: `${origin}${CUT.pathChunked}`,
+                    gate: `${origin}${GATE.path}`,
+                    hop: (n) => `${origin}${PATHS.hop}${n}`,
+                    status: (code) => `${origin}${PATHS.status}${code}`,
+                    bytes: (n) => `${origin}${PATHS.bytes}${n}`,
+                },
                 requests,
+                armGate,
                 close: closeServer,
             })
         })
@@ -124,4 +294,4 @@ function isolateExternal() {
 }
 
 
-export { startSampleServer, isolateExternal, ISOLATE_KEYS, SAMPLE }
+export { startSampleServer, isolateExternal, ISOLATE_KEYS, SAMPLE, GZIP, CUT, GATE }

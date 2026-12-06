@@ -9,3 +9,22 @@
 - **關閉服務**:變異「測試不呼叫 `server.close()`」會使 mocha 行程不結束(實測被逾時終止),故守門測試逐檔掃描 `server.close()`;`close()` 內併用 `closeAllConnections()` 以關閉保持連線者(沿用 w-dwload-dlp 之作法,未另行驗證其必要性).
 - **樣本之取得**:樣本與 jsDelivr 上之檔逐位元相同(2026-11-25 下載比對,140769 位元組),本機另有 `w-demores` 原始庫,本套件不加相依只存夾具(138 KB).
 - **進度回報之取樣點**:本機服務以每塊 16 KB 分塊送出(`SAMPLE.pieceSize`,每塊間讓出事件迴圈),`funProg` 才有多個取樣點;一次整包送出時用戶端可能只收到 1 塊,「throttle 被拿掉」之變異即測不出.測試以「100% 前之回報次數 ≤ 耗時整秒數＋2」把關 throttle(JSDoc 範例之輸出為 1 次處理中進度加最後之 100%).
+
+## 下載缺陷之修正(2026-12-07;規則 R2)
+
+- **壓縮回應之 `content-length` 不是計數之位元組數**:axios 於透通解壓時把 `res.data` 換成 zlib 串流並**刪除 `content-encoding`**,故不能以該標頭判斷是否壓縮;實測以 `res.data instanceof http.IncomingMessage` 判斷資料流是否為原始回應(修前 1 MiB 樣式資料壓成約 4 KB 之 gzip,進度算到 367.97%).
+- **axios 之 `timeout` 會中止傳輸中之串流本文**(不只等回應標頭):測試「傳輸中逾時」驗證其 reject 後既有檔不動、暫存檔已清;不必另寫 e2e 逾時案.
+- **`getPathParent('abc.mp4')`(純檔名)回空字串**:對它呼叫 `fsCreateFolder('')` 再以 `chkFsResult` 檢查會誤拋,須先判 `isestr(fd)`;有測試案(純檔名,於測試資料夾內 `process.chdir` 後還原)守住.
+- **`fsRenameFileSafe` 之目標為連結或資料夾時拒收**:故 `fp` 為連結者於傳輸結束才以固定字串失敗(README〈Breaking changes〉已寫);`fp` 於傳輸中被換成資料夾亦同(有測試案).
+- **暫存檔於 `unlinkSync` 前寫入流須已關閉,但不必自己等**:Windows 上未關閉之檔刪不掉;`stream/promises` 之 `pipeline` 於失敗時等全部串流(含寫入流)關閉才 reject(Node v24.22.1 實測三例,reject 時 `ws.closed` 為 true),故失敗處理內之「等寫入流 close」(`whenClosed`)是不可達之死碼——機械變異檢查之存活者揭露,已移除.暫存檔以 `openSync(…, 'wx')` 排他建立並以 `createWriteStream(null, { fd })` 接上,`created` 旗標才確定「是本次建立」,失敗只清本次建立者;`createWriteStream(null, { fd })` 於合法 fd 不同步拋錯(實測 1000 次).
+- **失敗時須 `res.data.destroy()` 釋放連線**:伺服端仍在等放行時,以 `armGate().closed`(回應之 `close` 事件)觀察用戶端是否已斷線;拿掉 `destroy()` 之變異只有這個觀察點抓得到.
+- **mocha 之 JSON reporter 遇 `AxiosError` 會靜默不輸出報告**:測試失敗時若錯誤物件(或其 `actual`/`expected`)含 axios 之請求與回應(循環結構),JSON reporter 序列化失敗而不寫報告、離開碼 0——依 JSON 報告判殺之工具(如機械變異檢查)會把「測試已紅」誤判為存活.預期成功之下載一律經 `dl()`/`errText`(`test/tools/errText.mjs`)把非預期 reject 轉成只含摘要文字之錯誤.
+- **`assert.deepEqual` 比對大緩衝區失敗時極慢甚至耗盡記憶體**(140 KB 之內容對 43 位元組,數秒至 `Array buffer allocation failed`):比對檔案內容改用 `Buffer#equals` 或雜湊(`assertOld()`、`sha256`).
+- **連結類 `fp` 之行為(Windows)**:`fsIsFolder` 對 junction 回 false(以 `lstat` 判斷),故資料夾連結不會在請求前被擋,而於傳輸結束由 `fsRenameFileSafe` 拒收(`failed to save the file to fp`),連結不動;檔案符號連結在未開啟開發人員模式之 Windows 上 `symlinkSync` 回 `EPERM`(測試以 try/catch 後 `this.skip()`),junction 與硬連結不需權限.硬連結可驗「取代而非就地覆寫」(舊硬連結保留舊內容).
+- **axios 之 `AxiosHeaders` 辨識**:axios 1.21.1 之 `core/Axios.js` 以 `instanceof` 或標籤 `AxiosHeaders` 加容器方法辨識其他副本之實例(`mergeConfig` 之 `headersToObject` 僅 `instanceof`),`isHeaders` 以標籤 `[object AxiosHeaders]` 接受其他副本之實例,避免靜默改用 `{}` 而遺失標頭.
+- **外部審查之使用**:審查者於快照夾讀檔時會順著 `node_modules` 讀 axios 原始碼,脈絡逼近 160K 前須注意;其意見以讀碼逐條核對,例如「`whenClosed` 之 `ws.closed` 於 Node 18 以前不存在」已被「該函數不可達而移除」覆蓋.
+- **測試之確定性**:傳輸中之狀態(既有檔仍完整、暫存檔存在)以閘門路由(`/gate/…` 送完數塊後等 `armGate().release()`)取得,不靠睡眠;「失敗後無進度回報」是否定斷言,以 1.2 秒觀察窗(大於節流 1000 ms)取得,修前版連跑 10 次皆紅;`fp` 無效值測試斷言 `server.requests.length === 0`.
+- **修前紅須在鏡像根跑**:修前版對 `''`、`'   '`、`-1` 等 `fp` 不會拒收而會真的寫檔(於工作目錄留下以空白或全形空白命名之檔);故修前紅於 `./tmp/` 下之鏡像根(只複製檔案、不建目錄連結,`node_modules` 向上解析)以鏡像根為工作目錄跑,不在本庫根目錄跑.
+- **合成之拒收輸入**:已撤銷之 `Proxy` 讀取即拋錯,`Object.prototype.toString.call(它)` 亦拋錯,測試標籤改用明寫之標題字串,不由值推導.
+- **工具與換行**:`src/WDwloadFile.mjs`、`README.md` 於工作樹為 CRLF(索引為 LF,`autocrlf=true`、`.editorconfig` 為 crlf),Write 工具寫出 LF——改後以換行正規化腳本統一為 CRLF 再驗(`file` 顯示 CRLF);測試與 sgud 為 LF.mocha 之 JSON reporter 不印 `N passing`,`quiet-run` 會警告找不到摘要行,統計以 JSON 內 `stats` 為準.
+- **發布包配置之安裝**:本機 npm 設有新版冷卻期,`npm ci` 對鎖檔版本報 `ETARGET`(加 `--min-release-age=0` 可蓋過,鎖檔版本須與工作樹已安裝者相同),重試時又遇 npm 快取內容檔 `ENOENT`;改為把工作樹之 `node_modules` 複製進解開目錄(複本、無目錄連結,掃描確認 0 個連結)後跑全套.

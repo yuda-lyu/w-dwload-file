@@ -47,6 +47,7 @@ describe('testNetworkGuard', function() {
         assert.ok(names.includes('WDwloadFile.test.mjs'), 'WDwloadFile.test.mjs not scanned')
         assert.ok(names.includes('sampleServer.mjs'), 'sampleServer.mjs not scanned')
         assert.ok(names.includes('api-sampleServer.test.mjs'), 'api-sampleServer.test.mjs not scanned')
+        assert.ok(names.includes('api-WDwloadFile.test.mjs'), 'api-WDwloadFile.test.mjs not scanned')
     })
 
     it('tests and tools contain no CDN domain', function() {
@@ -108,6 +109,7 @@ describe('testNetworkGuard', function() {
 
         //至少有主測試檔, 否則掃描失效(恆通過)
         assert.ok(hits.includes('WDwloadFile.test.mjs'), `hits=${hits.join(',')}`)
+        assert.ok(hits.includes('api-WDwloadFile.test.mjs'), `hits=${hits.join(',')}`)
 
     })
 

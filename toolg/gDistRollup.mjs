@@ -17,10 +17,16 @@ rollupFiles({
     globals: {
         'fs': 'fs',
         'stream': 'stream',
+        'stream/promises': 'stream/promises',
+        'http': 'http',
+        'crypto': 'crypto',
     },
     external: [
         'fs',
         'stream',
+        'stream/promises',
+        'http',
+        'crypto',
     ],
 })
 

@@ -140,13 +140,18 @@
 <dl class="details">
     
     <dt class="tag-description">Description:</dt>
-    <dd class="tag-description"><ul class="dummy"><li><p>下載檔案</p></li></ul></dd>
+    <dd class="tag-description"><ul class="dummy"><li><p>下載檔案</p>
+<p>先寫入與fp同資料夾之暫存檔，完整下載後才改名取代fp，故下載中斷、逾時、失敗或傳輸中進度回調拋錯時，fp原有之檔案不受影響且不殘留暫存檔(清除暫存檔為盡力而為，被他程序占用而刪不掉時可能殘留)；成功時fp若已存在則被取代為新檔(非就地覆寫，指向舊檔之硬連結仍保有舊內容)，fp為連結(符號連結等)時拒收。
+只接受2xx回應：3xx(如maxRedirects為0而未跟隨之轉址)與4xx、5xx皆reject(AxiosError，不寫檔)。
+失敗之reject值：本函數自行檢查之失敗(url、fp、建立資料夾、暫存檔、存檔)為固定說明字串(不含輸入值)，其餘(連線、狀態碼、傳輸中斷、逾時、funProg拋錯等)為原錯誤物件。
+fp無效時於發出請求之前即reject；opt為一般物件才讀取，各鍵給了而不合法者視為未給、改用預設(opt.debug為true時另輸出警告)。</p>
+<p>進度回報(opt.funProg)：回應帶有效之content-length且內容未經傳輸中解壓時，prog為已下載量/總量x99(最高99%)，na為總量；總量未知(缺標頭、標頭無效或為0、回應經解壓而標頭為壓縮後大小)時prog恆為0、na為0；完成後固定回報(100, 已下載量, 已下載量)，失敗時不再回報(含已排程之節流呼叫)；此最後一次回報發生於fp已被取代之後，其拋錯仍使Promise以該錯誤reject，但檔案已完整存入fp。</p></li></ul></dd>
     
 
     
     <dt class="tag-source">Source:</dt>
     <dd class="tag-source"><ul class="dummy"><li>
-        <a href="WDwloadFile.mjs.html">WDwloadFile.mjs</a>, <a href="WDwloadFile.mjs.html#line62">line 62</a>
+        <a href="WDwloadFile.mjs.html">WDwloadFile.mjs</a>, <a href="WDwloadFile.mjs.html#line118">line 118</a>
     </li></ul></dd>
     
 
@@ -292,7 +297,7 @@
                 </td>
             
 
-            <td class="description last"><p>輸入儲存mp4檔案路徑字串</p></td>
+            <td class="description last"><p>輸入儲存檔案路徑字串，須為非空白字串、非資料夾，上層資料夾不存在則建立</p></td>
         </tr>
 
     
@@ -395,7 +400,207 @@
                 </td>
             
 
-            <td class="description last"><p>輸入回傳進度函數，傳入參數為prog代表進度百分比、nn代表當前已下載ts檔案數量、na代表全部須下載ts檔案數量，預設null</p></td>
+            <td class="description last"><p>輸入回傳進度函數，傳入參數為prog代表進度百分比、nn代表當前已下載位元組數、na代表全部位元組數(總量未知時為0)，預設null</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>timeout</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">Number</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+                <td class="default">
+                
+                    <code>300000</code>
+                
+                </td>
+            
+
+            <td class="description last"><p>輸入逾時毫秒數，須為0至2147483647之數字(0為不逾時)，無效則用預設，預設300000(5分鐘)</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>maxRedirects</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">Number</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+                <td class="default">
+                
+                    <code>5</code>
+                
+                </td>
+            
+
+            <td class="description last"><p>輸入最多跟隨轉址次數，須為非負整數(0為不跟隨，回應為3xx時reject)，無效則用預設，預設5</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>headers</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">Object</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+                <td class="default">
+                
+                    <code>{}</code>
+                
+                </td>
+            
+
+            <td class="description last"><p>輸入請求標頭，須為一般物件或AxiosHeaders(含其他axios副本建立者)，無效則用預設，預設{}</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>debug</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">Boolean</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+                <td class="default">
+                
+                    <code>false</code>
+                
+                </td>
+            
+
+            <td class="description last"><p>輸入是否輸出opt非預期輸入之警告，須恰為true才生效，預設false</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>funLog</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">function</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+                <td class="default">
+                
+                    <code>null</code>
+                
+                </td>
+            
+
+            <td class="description last"><p>輸入警告輸出函數，格式為(msg, { fn, reason, key })，未給則用console.warn，預設null</p></td>
         </tr>
 
     
@@ -428,7 +633,7 @@
 
         
 <div class="param-desc">
-    <p>回傳Promise，resolve回傳成功訊息，reject回傳錯誤訊息</p>
+    <p>回傳Promise，resolve回傳'ok'，reject回傳錯誤訊息字串或錯誤物件</p>
 </div>
 
 
@@ -470,7 +675,7 @@
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Sat Dec 05 2026 15:55:03 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Mon Dec 07 2026 01:40:38 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>
