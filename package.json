@@ -1,14 +1,14 @@
 {
   "name": "w-dwload-file",
-  "version": "1.0.77",
+  "version": "1.0.78",
   "description": "以HTTP下載檔案並回報進度之工具",
   "main": "dist/w-dwload-file.umd.js",
   "dependencies": {
     "axios": "^1.21.1",
-    "wsemi": "^1.9.107"
+    "wsemi": "^1.9.108"
   },
   "devDependencies": {
-    "w-package-tools": "^1.1.37"
+    "w-package-tools": "^1.1.39"
   },
   "scripts": {
     "test": "mocha --parallel \"test/*.test.mjs\" --timeout 180000",
