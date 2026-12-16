@@ -55,13 +55,13 @@ import isestr from 'wsemi/src/isestr.mjs'
 import isfun from 'wsemi/src/isfun.mjs'
 import isenum from 'wsemi/src/isenum.mjs'
 import isPlainObj from 'wsemi/src/isPlainObj.mjs'
-import chkPath from 'wsemi/src/chkPath.mjs'
 import chkFsResult from 'wsemi/src/chkFsResult.mjs'
 import getOptReader from 'wsemi/src/getOptReader.mjs'
 import getPathParent from 'wsemi/src/getPathParent.mjs'
 import genTmpFilePath from 'wsemi/src/genTmpFilePath.mjs'
 import getDiagSecrets from 'wsemi/src/getDiagSecrets.mjs'
 import maskDiagErr from 'wsemi/src/maskDiagErr.mjs'
+import fsChkFileTarget from 'wsemi/src/fsChkFileTarget.mjs'
 import fsIsFolder from 'wsemi/src/fsIsFolder.mjs'
 import fsCreateFolder from 'wsemi/src/fsCreateFolder.mjs'
 import fsRenameFileSafe from 'wsemi/src/fsRenameFileSafe.mjs'
@@ -76,10 +76,6 @@ let TIMEOUT_DEF = 5 * 60 * 1000
 let MAX_REDIRECTS_DEF = 5
 
 
-//NAME_MAX, fp最末段(檔名)之長度上限: Windows以UTF-16碼元計, 其他平台以UTF-8位元組計
-let NAME_MAX = 255
-
-
 //RE_CRED_HEADER, 名稱含下列字樣之標頭其值視為憑證
 let RE_CRED_HEADER = /cookie|auth|token|secret|passw|pwd|credential|session|signature|api[_-]?key|[_-]key$/i
 
@@ -87,31 +83,6 @@ let RE_CRED_HEADER = /cookie|auth|token|secret|passw|pwd|credential|session|sign
 //isHeaders, opt.headers之檢測: 一般物件、axios之AxiosHeaders實例(類別實例, 不可用isPlainObj)、或其他axios副本(版本不同或重複安裝)之AxiosHeaders實例(以標籤'AxiosHeaders'辨識, 與axios自身之辨識一致)
 function isHeaders(v) {
     return isPlainObj(v) || v instanceof axios.AxiosHeaders || Object.prototype.toString.call(v) === '[object AxiosHeaders]'
-}
-
-
-//chkFp, 檢查儲存檔案路徑, 回傳說明字串, 有效為''(不回顯輸入值)
-function chkFp(fp) {
-
-    //非空字串、非純空白、不含NUL, 且為可寫入之檔案路徑(不以分隔字元結尾、不為'.'、'..'、根、裝置命名空間, 最末段為合法檔名; 只依字面判定)
-    let msg = chkPath(fp, 'fp', { nonBlank: true, file: true })
-    if (msg !== '') {
-        return msg
-    }
-
-    //檔名超過平台上限者下載完成後才無法存檔, 故先拒(整段路徑之長度不檢查)
-    let name = path.basename(fp)
-    let win = process.platform === 'win32'
-    if ((win ? name.length : Buffer.byteLength(name)) > NAME_MAX) {
-        return `invalid fp: must be a file path whose file name is at most ${NAME_MAX} ${win ? 'UTF-16 code units' : 'UTF-8 bytes'}`
-    }
-
-    //不得為既存資料夾(指向資料夾之連結亦是), 否則下載完成後才無法存檔
-    if (fsIsFolder(fp, { followLink: true })) {
-        return 'invalid fp: must be a file path'
-    }
-
-    return ''
 }
 
 
@@ -175,32 +146,13 @@ function hasUserinfoNoScheme(url) {
 }
 
 
-//queryValuesOf, 網址字串中全部查詢參數之值(無「=」者整段即值), 原字面與解析後字面兩種寫法皆取, '+'另取空白形
-//true、false、null不列: 否則錯誤值中同字一併被取代
-function queryValuesOf(s) {
-    let r = []
+//queryUrlsOf, 網址字串之查詢字串掛到虛擬主機, 供getDiagSecrets以queryValues: 'all'取其每個查詢值; 非非空字串或無查詢字串者回空陣列
+//只取查詢字串而不給整串: urls之整串、主機與路徑皆視為秘密, 給整串會遮掉錯誤值內之網址與主機名
+function queryUrlsOf(s) {
     if (!isestr(s)) {
-        return r
+        return []
     }
-    let list = [s]
-    try {
-        list.push(new URL(s, 'http://wdf.invalid').href)
-    }
-    catch (err) {} //解析不了者只取原字面
-    for (let u of list) {
-        let q = u.split('#')[0]
-        let i = q.indexOf('?')
-        if (i &lt; 0) {
-            continue
-        }
-        for (let part of q.slice(i + 1).split('&amp;')) {
-            let v = part.slice(part.indexOf('=') + 1)
-            if (!/^(?:true|false|null)$/i.test(v)) {
-                r.push(v, v.replace(/\+/g, ' '))
-            }
-        }
-    }
-    return r
+    return (s.match(/\?.*/gs) ?? []).map((q) => `http://wdf.invalid/${q}`)
 }
 
 
@@ -209,7 +161,7 @@ function queryValuesOf(s) {
 let RE_AUTHORITY = /^(?:[^/\\?#:@]*:)?[/\\\t\n\r]*((?:[^/\\?#]*@)?)[^/\\?#]*/
 
 
-//urlSecretsOf, 網址之帳密段之秘密來源{ urls, values }(查詢參數值另由queryValuesOf取)
+//urlSecretsOf, 網址之帳密段之秘密來源{ urls, values }(查詢參數值由getDiagSecrets之queryValues: 'all'取)
 //主機段代換為虛擬主機後解析: 主機或埠寫法錯誤、相對與協定相對、漏寫斜線或方案之網址亦取得到(帳密段之後恆為合法主機); 虛擬主機不出現於錯誤值, getDiagSecrets把無帳密網址之主機當憑證亦無妨
 //只有帳號而無密碼之帳密段即權杖, 另以values列入(解碼形由getDiagSecrets衍生)與其Basic標頭形式; 單獨帳號getDiagSecrets不列入對外錯誤值之遮罩清單
 //帳密段之原字面另以values列入: 解析器剔除其內之tab與換行, 錯誤值之config.url等仍是原字面
@@ -260,7 +212,8 @@ function releaseBody(data) {
 }
 
 
-//maskErr, 外來之錯誤值交出前移除憑證(網址之帳密與全部查詢參數值、帶憑證之請求標頭與回應之Set-Cookie): 無可遮者原物件原樣, 有者為同類別之副本
+//maskErr, 外來之錯誤值交出前移除憑證(網址之帳密與全部查詢參數值、帶憑證之請求標頭與回應之Set-Cookie)
+//無可遮且不含不可檢查之內容者原物件原樣, 否則為同類別之副本; 持有agent、socket等共用連線資源者(Node之http錯誤皆是)亦為副本, 其下呈現為'[Object]'(maskDiagErr)
 function maskErr(err, url, headers, res) {
 
     //網址之帳密; 取不到即無法判定可遮者, 不交出原錯誤(比照maskDiagErr回固定之Error), 回應本體一併放棄
@@ -285,7 +238,8 @@ function maskErr(err, url, headers, res) {
         catch (errGet) {}
     }
 
-    //各來源之查詢參數值: 呼叫端之網址、請求設定之網址(攔截器可改寫)、實際送出之路徑(含axios.defaults.params)、轉址途中之網址、超過轉址次數時未跟隨之下一跳、未跟隨之轉址
+    //各來源之查詢字串(每個查詢值皆為秘密): 呼叫端之網址、請求設定之網址(攔截器可改寫)、實際送出之路徑(含axios.defaults.params)、轉址途中之網址、超過轉址次數時未跟隨之下一跳、未跟隨之轉址
+    let urls = [...ss.urls]
     let rq = () => err?.request ?? res?.request
     for (let get of [
         () => url,
@@ -296,12 +250,12 @@ function maskErr(err, url, headers, res) {
         () => err?.response?.headers?.location,
     ]) {
         try {
-            values.push(...queryValuesOf(get()))
+            urls.push(...queryUrlsOf(get()))
         }
         catch (errGet) {}
     }
 
-    return keepBody(err, maskDiagErr(err, getDiagSecrets({ urls: ss.urls, values })))
+    return keepBody(err, maskDiagErr(err, getDiagSecrets({ urls, values }, { queryValues: 'all' })))
 }
 
 
@@ -309,15 +263,15 @@ function maskErr(err, url, headers, res) {
  * 下載檔案
  *
  * 先寫入與fp同資料夾之暫存檔(檔名以目標檔名為前綴、每次不同、副檔名為tmp)，完整下載後才改名取代fp，故下載中斷、逾時、失敗或傳輸中進度回調拋錯時，fp原有之檔案不受影響且不殘留暫存檔(清除暫存檔為盡力而為，被他程序占用而刪不掉時可能殘留)；成功時fp若已存在則被取代為新檔(非就地覆寫，指向舊檔之硬連結仍保有舊內容)。
- * 連結：fp之上層資料夾(任一層)為指向資料夾之連結(符號連結、junction)時照常下載，為失效之連結或指向檔案之連結時reject；fp本身為指向資料夾之連結時視為資料夾而拒收，為指向檔案之連結或失效之連結時不經之寫入、下載完成後拒收。
+ * 連結：fp之上層資料夾(任一層)為指向資料夾之連結(符號連結、junction)時照常下載，為失效之連結或指向檔案之連結時reject；fp本身為指向資料夾之連結、失效或循環之連結(Windows含指向檔案之junction)時於請求前拒收，為指向檔案之符號連結時不經之寫入、下載完成後拒收。
  * 只接受2xx回應：3xx(如maxRedirects為0而未跟隨之轉址)與4xx、5xx皆reject(AxiosError，不寫檔)。
- * 失敗之reject值：本函數自行檢查之失敗(url、fp、建立資料夾、暫存檔、存檔)為固定說明字串(不含輸入值)；其餘(連線、狀態碼、傳輸中斷、逾時、funProg拋錯等)為外來之錯誤值，交出前移除本次呼叫之憑證(網址之帳密、url與轉址後網址及實際送出路徑之全部查詢參數值、名稱帶憑證字樣之請求標頭值與回應之Set-Cookie；查詢參數值長度4以上者才取代，true、false、null除外，錯誤值中同字之其他文字亦一併取代)：無可遮且無不可檢查之內容者為原值(同一物件)，否則為同類別之副本(保留message、code、response.status與response.headers；axios自行拋出之錯誤因config、request無法完整檢查，通常為副本)，非2xx回應之response.data仍為可讀之串流；無法判定可遮者時reject固定之Error('***')。
- * url、fp無效時(含帶帳密段而無方案之url、檔名超過長度上限之fp)於發出請求之前即reject；opt為一般物件才讀取，各鍵給了而不合法者視為未給、改用預設(opt.debug為true時另輸出警告)。
+ * 失敗之reject值：本函數自行檢查之失敗(url、fp、建立資料夾、暫存檔、存檔)為固定說明字串(不含輸入值)；其餘(連線、狀態碼、傳輸中斷、逾時、funProg拋錯等)為外來之錯誤值，交出前移除本次呼叫之憑證(網址之帳密、url與轉址後網址及實際送出路徑之全部查詢參數值、名稱帶憑證字樣之請求標頭值與回應之Set-Cookie；查詢參數值依wsemi之getDiagSecrets(queryValues: 'all')衍生(含以;分段之各段、user與password兩參數之並列形式等)，長度4以上者才取代，true、false、null除外，錯誤值中同字之其他文字亦一併取代)：無可遮且無不可檢查之內容者為原值(同一物件)，否則為同類別之副本(保留message、code、response.status與response.headers)，非2xx回應之response.data仍為可讀之串流；持有HTTP agent、socket等共用連線資源之錯誤值(Node之axios錯誤通常如此)一律為副本且該類資源呈現為'[Object]'，不帶同時進行中之其他下載之資料；無法判定可遮者時reject固定之Error('***')。
+ * url、fp無效時(含帶帳密段而無方案之url、檔名超過長度上限或目前狀態無法寫入之fp)於發出請求之前即reject；opt為一般物件才讀取，各鍵給了而不合法者視為未給、改用預設(opt.debug為true時另輸出警告)。
  *
  * 進度回報(opt.funProg)：回應帶有效之content-length且內容未經傳輸中解壓時，prog為已下載量/總量x99(最高99%)，na為總量；總量未知(缺標頭、標頭無效或為0、回應經解壓而標頭為壓縮後大小)時prog恆為0、na為0；完成後固定回報(100, 已下載量, 已下載量)，失敗時不再回報(含已排程之節流呼叫)；此最後一次回報發生於fp已被取代之後，其拋錯仍使Promise以該錯誤reject，但檔案已完整存入fp。
  *
  * @param {String} url 輸入檔案網址字串，須為非空字串；帶帳密段(使用者:密碼@)者須帶方案(如https://)
- * @param {String} fp 輸入儲存檔案路徑字串，須為非空白之檔案路徑(不以分隔字元結尾，不為'.'、'..'、磁碟根、分享根或裝置路徑，最末段不含控制字元與&lt;>:"|?*、尾端非點或空白、非Windows保留裝置名如nul、con.txt，各平台皆同；最末段長度於Windows不超過255個UTF-16碼元、其他平台不超過255個UTF-8位元組；整段路徑之長度不檢查)，且非資料夾；上層資料夾不存在則建立
+ * @param {String} fp 輸入儲存檔案路徑字串，須為非空白之檔案路徑(不以分隔字元結尾，不為'.'、'..'、磁碟根、分享根或裝置路徑，最末段不含控制字元與&lt;>:"|?*、尾端非點或空白、非Windows保留裝置名如nul、con.txt，各平台皆同；最末段長度於Windows不超過255個UTF-16碼元、其他平台不超過255個UTF-8位元組；不另檢查整段路徑之長度)；目前須為一般檔(含指向一般檔之符號連結)或不存在而上層為資料夾(既存資料夾、指向資料夾之連結、懸空或循環之連結、FIFO等特殊檔、上層為檔案或懸空連結、取不到狀態者拒收，判定同wsemi之fsChkFileTarget)；上層資料夾不存在則建立
  * @param {Object} [opt={}] 輸入設定物件，預設{}
  * @param {Function} [opt.funProg=null] 輸入回傳進度函數，傳入參數為prog代表進度百分比、nn代表當前已下載位元組數、na代表全部位元組數(總量未知時為0)，預設null
  * @param {Number} [opt.timeout=300000] 輸入逾時毫秒數，須為0至2147483647之數字(0為不逾時)，無效則用預設，預設300000(5分鐘)
@@ -375,8 +329,8 @@ async function WDwloadFile(url, fp, opt = {}) {
         return Promise.reject('invalid url: must include a scheme such as "https://" when it contains user info')
     }
 
-    //check fp, 先於任何副作用(建立資料夾、發出請求)
-    let msgFp = chkFp(fp)
+    //check fp, 先於任何副作用(建立資料夾、發出請求): 字面(非空白、可寫入之檔案路徑)、檔名長度、目前狀態(須為一般檔或不存在, 且上層為資料夾; 懸空或循環之連結、特殊檔、判不出者拒收)
+    let msgFp = fsChkFileTarget(fp)
     if (msgFp !== '') {
         return Promise.reject(msgFp)
     }
@@ -524,7 +478,7 @@ export default WDwloadFile
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Wed Dec 16 2026 21:39:11 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Thu Dec 17 2026 02:01:30 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>
