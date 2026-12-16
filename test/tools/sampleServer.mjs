@@ -41,14 +41,18 @@ let GATE = {
     path: '/gate/aigen.mp4',
 }
 
-//其他路徑之前綴: /nolen/aigen.mp4(分塊、無Content-Length)、/redirect/aigen.mp4(302轉至樣本)、/hop/<n>(轉址n次後為樣本)、/status/<碼>(固定狀態碼與本文)、/bytes/<n>(n個位元組'a'並宣告Content-Length)
+//其他路徑之前綴: /nolen/aigen.mp4(分塊、無Content-Length)、/redirect/aigen.mp4(302轉至樣本)、/hop/<n>(轉址n次後為樣本)、/status/<碼>(固定狀態碼與本文)、/bytes/<n>(n個位元組'a'並宣告Content-Length)、/cookie/<碼>(固定狀態碼, 帶Set-Cookie)
 let PATHS = {
     nolen: '/nolen/aigen.mp4',
     redirect: '/redirect/aigen.mp4',
     hop: '/hop/',
     status: '/status/',
     bytes: '/bytes/',
+    cookie: '/cookie/',
 }
+
+//SERVER_COOKIE, /cookie/<碼>回應之Set-Cookie值(伺服端發出之憑證)
+let SERVER_COOKIE = 'SRV-COOKIE-4d5e6f7a'
 
 
 /**
@@ -162,6 +166,14 @@ function startSampleServer() {
             }
         }
 
+        //固定狀態碼, 帶Set-Cookie(伺服端發出之憑證), 本文為'cookie <碼>'
+        if (pathname.startsWith(PATHS.cookie)) {
+            let code = Number(pathname.slice(PATHS.cookie.length))
+            if (Number.isInteger(code) && code >= 200 && code <= 599) {
+                return send(code, { 'Content-Type': 'text/plain', 'Set-Cookie': `sid=${SERVER_COOKIE}; Path=/files; HttpOnly` }, `cookie ${code}`)
+            }
+        }
+
         //n個位元組'a', 宣告Content-Length
         if (pathname.startsWith(PATHS.bytes)) {
             let n = Number(pathname.slice(PATHS.bytes.length))
@@ -244,6 +256,7 @@ function startSampleServer() {
                     hop: (n) => `${origin}${PATHS.hop}${n}`,
                     status: (code) => `${origin}${PATHS.status}${code}`,
                     bytes: (n) => `${origin}${PATHS.bytes}${n}`,
+                    cookie: (code) => `${origin}${PATHS.cookie}${code}`,
                 },
                 requests,
                 armGate,
@@ -294,4 +307,4 @@ function isolateExternal() {
 }
 
 
-export { startSampleServer, isolateExternal, ISOLATE_KEYS, SAMPLE, GZIP, CUT, GATE }
+export { startSampleServer, isolateExternal, ISOLATE_KEYS, SAMPLE, GZIP, CUT, GATE, SERVER_COOKIE }

@@ -7,7 +7,7 @@ import assert from 'assert'
 import axios from 'axios'
 import { fileURLToPath } from 'url'
 import zlib from 'zlib'
-import { startSampleServer, isolateExternal, ISOLATE_KEYS, SAMPLE, GZIP, CUT, GATE } from './tools/sampleServer.mjs'
+import { startSampleServer, isolateExternal, ISOLATE_KEYS, SAMPLE, GZIP, CUT, GATE, SERVER_COOKIE } from './tools/sampleServer.mjs'
 
 
 //本機樣本服務(規則帳本R1)之自身測試: 樣本逐位元同原檔、服務只綁127.0.0.1並記錄請求、isolateExternal令axios之對外請求即失敗
@@ -174,6 +174,13 @@ describe('sampleServer', function() {
             let withHeader = await rawGet(srv.urls.bytes(1), { headers: { 'X-Probe': 'v1' } })
             assert.strict.deepEqual(withHeader.status, 200)
             assert.strict.deepEqual(srv.requests[srv.requests.length - 1].headers['x-probe'], 'v1')
+
+            //帶Set-Cookie之固定狀態碼: 本文為'cookie <碼>', Set-Cookie含SERVER_COOKIE; 範圍外為404
+            let c = await rawGet(srv.urls.cookie(401))
+            assert.strict.deepEqual([c.status, c.body.toString()], [401, 'cookie 401'])
+            assert.strict.deepEqual(c.headers['set-cookie'], [`sid=${SERVER_COOKIE}; Path=/files; HttpOnly`])
+            let cBad = await rawGet(srv.urls.cookie(199))
+            assert.strict.deepEqual(cBad.status, 404)
 
         }
         finally {
