@@ -8,6 +8,9 @@ import util from 'util'
 import { Readable } from 'stream'
 import axios from 'axios'
 import getOptReader from 'wsemi/src/getOptReader.mjs'
+import fsChkFileTarget from 'wsemi/src/fsChkFileTarget.mjs'
+import getDiagSecrets from 'wsemi/src/getDiagSecrets.mjs'
+import maskDiagErr from 'wsemi/src/maskDiagErr.mjs'
 import { fileURLToPath } from 'url'
 import WDwloadFile from '../src/WDwloadFile.mjs'
 import { startSampleServer, isolateExternal, SAMPLE, GZIP, CUT, SERVER_COOKIE } from './tools/sampleServer.mjs'
@@ -580,24 +583,26 @@ describe('api-WDwloadFile', function() {
             let url = server.urls.mp4
             let fd = fdOf('fpFolder')
             fs.mkdirSync(fd, { recursive: true })
-            for (let fp of [fd, `${fd}/`, `${fd}\\`, path.join(fdOf('fpNotYet'), 'sub') + '/']) {
+            //[fp, 訊息]: 尾端分隔字元依字面拒收, 既存資料夾依目前狀態拒收
+            let sep = 'invalid fp: must be a file path'
+            let dir = 'invalid fp: must be a file or not exist'
+            for (let [fp, err] of [[fd, dir], [`${fd}/`, sep], [`${fd}\\`, sep], [path.join(fdOf('fpNotYet'), 'sub') + '/', sep]]) {
                 let r = await settle(WDwloadFile(url, fp))
-                assert.strict.deepEqual(r, { ok: false, err: 'invalid fp: must be a file path' }, `fp=${fp}`)
+                assert.strict.deepEqual(r, { ok: false, err }, `fp=${fp}`)
             }
             assert.strict.deepEqual(server.requests.length, 0, 'no request should be sent')
             assert.ok(!fs.existsSync(path.join(fdTmp, 'fpNotYet')), 'no folder should be created')
         })
 
-        //檔名長度上限: Windows以UTF-16碼元計, 其他平台以UTF-8位元組計
-        let unitMsg = (unit) => `invalid fp: must be a file path whose file name is at most 255 ${unit}`
-        let unitHere = process.platform === 'win32' ? 'UTF-16 code units' : 'UTF-8 bytes'
+        //檔名長度上限: Windows以UTF-16碼元計, 其他平台以UTF-8位元組計(由fsChkFileTarget判定, 訊息不帶單位)
+        let msgLong = 'invalid fp: file name too long'
 
         it('a file name over the limit is rejected with a fixed message before any request or folder creation; a name of exactly the limit downloads', async function() {
             let url = server.urls.mp4
             let fd = path.join(fdOf('nameLong'), 'sub')
 
             let r = await settle(WDwloadFile(url, path.join(fd, 'a'.repeat(256))))
-            assert.strict.deepEqual(r, { ok: false, err: unitMsg(unitHere) })
+            assert.strict.deepEqual(r, { ok: false, err: msgLong })
             assert.strict.deepEqual(server.requests.length, 0, 'no request should be sent')
             assert.ok(!fs.existsSync(fd), 'no folder should be created')
 
@@ -608,36 +613,19 @@ describe('api-WDwloadFile', function() {
         })
 
         it('the file name limit counts UTF-16 code units on Windows and UTF-8 bytes on other platforms', async function() {
-            let descriptor = Object.getOwnPropertyDescriptor(process, 'platform')
-
-            //callAs, 以指定平台呼叫: 長度檢查在呼叫之同步段完成, 呼叫後立即還原
-            let callAs = (platform, name) => {
-                Object.defineProperty(process, 'platform', { ...descriptor, value: platform })
-                try {
-                    return settle(WDwloadFile(server.urls.mp4, path.join(fdOf('nameUnits'), name)))
-                }
-                finally {
-                    Object.defineProperty(process, 'platform', descriptor)
-                }
-            }
-
-            //[平台, 檔名, 是否超過上限, 單位]
-            let cases = [
-                ['win32', '中'.repeat(100), false, 'UTF-16 code units'], //100碼元, 300位元組
-                ['win32', '😀'.repeat(128), true, 'UTF-16 code units'], //128字, 256碼元
-                ['linux', '中'.repeat(85), false, 'UTF-8 bytes'], //255位元組
-                ['linux', `${'中'.repeat(85)}a`, true, 'UTF-8 bytes'], //86字, 256位元組
-                ['darwin', '中'.repeat(100), true, 'UTF-8 bytes'],
-            ]
-            for (let [i, [platform, name, over, unit]] of cases.entries()) {
+            //[檔名, 是否超過上限]: 依本平台之單位(另一平台之單位由wsemi之測試涵蓋)
+            let cases = process.platform === 'win32'
+                ? [['中'.repeat(100), false], ['😀'.repeat(128), true]] //100碼元(300位元組); 128字而256碼元
+                : [['中'.repeat(85), false], [`${'中'.repeat(85)}a`, true]] //255位元組; 86字而256位元組
+            for (let [i, [name, over]] of cases.entries()) {
                 server.requests.length = 0
-                let r = await callAs(platform, name)
+                let r = await settle(WDwloadFile(server.urls.mp4, path.join(fdOf('nameUnits'), name)))
                 if (over) {
-                    assert.strict.deepEqual(r, { ok: false, err: unitMsg(unit) }, `case ${i}`)
+                    assert.strict.deepEqual(r, { ok: false, err: msgLong }, `case ${i}`)
                     assert.strict.deepEqual(server.requests.length, 0, `case ${i}: no request`)
                 }
                 else {
-                    assert.ok(!String(r.err).startsWith('invalid fp'), `case ${i}: ${String(r.err)}`)
+                    assert.strict.deepEqual(r, { ok: true, value: 'ok' }, `case ${i}`)
                 }
             }
         })
@@ -662,7 +650,7 @@ describe('api-WDwloadFile', function() {
             fs.symlinkSync(real, fp, 'junction')
             try {
                 let r = await settle(WDwloadFile(url, fp))
-                assert.strict.deepEqual(r, { ok: false, err: 'invalid fp: must be a file path' })
+                assert.strict.deepEqual(r, { ok: false, err: 'invalid fp: must be a file or not exist' })
                 assert.strict.deepEqual(server.requests.length, 0, 'no request should be sent')
                 assert.ok(fs.lstatSync(fp).isSymbolicLink(), 'the link should be kept')
                 assert.strict.deepEqual(fs.readdirSync(real), [])
@@ -710,7 +698,7 @@ describe('api-WDwloadFile', function() {
             }
         })
 
-        it('the folder of fp cannot be created: rejects with a fixed message before the request', async function() {
+        it('a part of the folder of fp is a file: rejects with a fixed message before the request', async function() {
             let url = server.urls.mp4
 
             //上層路徑中有一段為一般檔案, 無法建立資料夾
@@ -719,9 +707,112 @@ describe('api-WDwloadFile', function() {
             let fpBlock = path.join(fd, 'block')
             fs.writeFileSync(fpBlock, 'x')
             let r = await settle(WDwloadFile(url, path.join(fpBlock, 'sub', 'abc.bin')))
-            assert.strict.deepEqual(r, { ok: false, err: 'failed to create the folder of fp' })
+            assert.strict.deepEqual(r, { ok: false, err: 'invalid fp: must be under a folder' })
             assert.strict.deepEqual(server.requests.length, 0, 'no request should be sent')
             assert.strict.deepEqual(fs.readFileSync(fpBlock, 'utf8'), 'x')
+        })
+
+        it('the folder of fp cannot be created (the system refuses): rejects with a fixed message before the request', async function() {
+            let fd = path.join(fdOf('fdNoSpace'), 'sub')
+
+            //檢查通過而建立資料夾失敗(磁碟已滿等): 只對本案之資料夾, 於最末端之mkdirSync拋錯
+            let mkdirSync = fs.mkdirSync
+            let hits = 0
+            fs.mkdirSync = function(p, ...args) {
+                if (String(p).includes('fdNoSpace')) {
+                    hits++
+                    throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' })
+                }
+                return mkdirSync.call(this, p, ...args)
+            }
+            let r = null
+            try {
+                r = await settle(WDwloadFile(server.urls.mp4, path.join(fd, 'abc.bin')))
+            }
+            finally {
+                fs.mkdirSync = mkdirSync
+            }
+            assert.ok(hits > 0, 'the failure should have been injected')
+            assert.strict.deepEqual(r, { ok: false, err: 'failed to create the folder of fp' })
+            assert.strict.deepEqual(server.requests.length, 0, 'no request should be sent')
+            assert.ok(!fs.existsSync(path.dirname(fd)))
+        })
+
+        //目前狀態不可寫入者(懸空或循環之連結、指向檔案之連結、上層為檔案或懸空連結): 依fsChkFileTarget拒收, 訊息即其回傳
+        it('fp that cannot be written because of what is on disk (dangling or looping link, link to a file, a parent that is a file) is rejected as fsChkFileTarget says, before the request', async function() {
+            let fd = fdOf('fpState')
+            fs.mkdirSync(fd, { recursive: true })
+            let file = path.join(fd, 'file.bin')
+            fs.writeFileSync(file, OLD)
+            let links = []
+            let link = (name, target) => {
+                let p = path.join(fd, name)
+                fs.symlinkSync(target, p, 'junction')
+                links.push(p)
+                return p
+            }
+            let gone = path.join(fd, 'gone')
+            fs.mkdirSync(gone)
+            let dangling = link('dangling', gone)
+            fs.rmdirSync(gone)
+            let loopA = path.join(fd, 'loopA')
+            let loopB = path.join(fd, 'loopB')
+            link('loopA', loopB)
+            link('loopB', loopA)
+
+            let NOT = 'invalid fp: must be a file or not exist'
+            let UNDER = 'invalid fp: must be under a folder'
+            let cases = [
+                [dangling, NOT],
+                [loopA, NOT],
+                [path.join(file, 'abc.bin'), UNDER],
+                [path.join(dangling, 'abc.bin'), UNDER],
+                [path.join(loopA, 'abc.bin'), UNDER],
+            ]
+            //指向檔案之junction(Windows; 其他平台之連結至檔案即一般檔)
+            if (process.platform === 'win32') {
+                cases.push([link('toFile', file), NOT])
+            }
+            try {
+                for (let [fp, msg] of cases) {
+                    assert.strict.deepEqual(fsChkFileTarget(fp), msg, `fsChkFileTarget: ${fp}`)
+                    let r = await settle(WDwloadFile(server.urls.mp4, fp))
+                    assert.strict.deepEqual(r, { ok: false, err: msg }, `fp=${fp}`)
+                }
+                assert.strict.deepEqual(server.requests.length, 0, 'no request should be sent')
+                assert.ok(!fs.existsSync(gone), 'the missing target should not be created')
+                assertOld(file)
+                assert.strict.deepEqual(fs.readdirSync(fd).length, links.length + 1, 'nothing should be added')
+            }
+            finally {
+                for (let p of links) {
+                    fs.unlinkSync(p) //只拆連結
+                }
+            }
+            assertOld(file)
+        })
+
+        it('fp whose state cannot be read is rejected before the request (it is not treated as absent)', async function() {
+            let fp = path.join(fdOf('fpUnread'), 'abc.bin')
+            let statSync = fs.statSync
+            let hits = 0
+            fs.statSync = function(p, ...args) {
+                if (p === fp) {
+                    hits++
+                    throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+                }
+                return statSync.call(this, p, ...args)
+            }
+            let r = null
+            try {
+                r = await settle(WDwloadFile(server.urls.mp4, fp))
+            }
+            finally {
+                fs.statSync = statSync
+            }
+            assert.ok(hits > 0, 'the failure should have been injected')
+            assert.strict.deepEqual(r, { ok: false, err: 'invalid fp: must be a file or not exist' })
+            assert.strict.deepEqual(server.requests.length, 0, 'no request should be sent')
         })
 
         it('creates the missing folders of fp, and a bare file name (working folder) needs none', async function() {
@@ -805,7 +896,7 @@ describe('api-WDwloadFile', function() {
                 for (let link of [dangling, toFile]) {
                     for (let fp of [path.join(link, 'abc.bin'), path.join(link, 'sub', 'abc.bin')]) {
                         let r = await settle(WDwloadFile(server.urls.mp4, fp))
-                        assert.strict.deepEqual(r, { ok: false, err: 'failed to create the folder of fp' }, `fp=${fp}`)
+                        assert.strict.deepEqual(r, { ok: false, err: 'invalid fp: must be under a folder' }, `fp=${fp}`)
                     }
                 }
                 assert.strict.deepEqual(server.requests.length, 0, 'no request should be sent')
@@ -1174,7 +1265,7 @@ describe('api-WDwloadFile', function() {
             }
         })
 
-        it('an error or value with nothing to mask is rejected as the very same one', async function() {
+        it('an error or value with nothing to mask, and no shared agent or socket in it, is rejected as the very same one', async function() {
             let url = `${server.urls.mp4}?token=${SEC.query}`
             let cases = [['transfer', new Error('funProg failed')], ['transfer', 'plain text'], ['final', new Error('funProg failed')], ['final', 'plain text'], ['final', null]]
             for (let [at, thrown] of cases) {
@@ -1370,6 +1461,58 @@ describe('api-WDwloadFile', function() {
                 assert.strict.deepEqual(err.message, want, at)
                 let err2 = await failIn(at, base, `at [${base}] [200] [cookie]`)
                 assert.strict.deepEqual(err2.message, `at [${base}] [200] [cookie]`, at)
+            }
+        })
+
+        it('query values are masked by wsemi rules (queryValues all): any name, and the parts of a value split by ";"; the text agrees with wsemi', async function() {
+            let q = 'zz9=AAAA-1234&x_y.z=BBBB+5678%2FccccDD&list=SEGA-111;SEGB-222&BARE-Kk33'
+            let url = `${server.urls.cookie(200)}?${q}`
+            let message = 'a [AAAA-1234] b [BBBB 5678/ccccDD] c [BBBB+5678%2FccccDD] d [SEGB-222] e [SEGA-111] f [BARE-Kk33]'
+            let want = 'a [***] b [***] c [***] d [***] e [***] f [***]'
+            let wsemiText = maskDiagErr(new Error(message), getDiagSecrets({ urls: [url] }, { queryValues: 'all' })).message
+            assert.strict.deepEqual(wsemiText, want, 'precondition: wsemi masks all of them')
+            for (let at of ['transfer', 'final']) {
+                let err = await failIn(at, url, message)
+                assert.strict.deepEqual(err.message, want, at)
+            }
+        })
+
+        it('a rejection value does not carry the shared agent: the query of another download running at the same time is not in it', async function() {
+            let held = null
+            let srv = http.createServer((req, res) => {
+                if (req.url.startsWith('/hold')) {
+                    held = res //扣住, 不回應: 此下載進行中
+                    return
+                }
+                res.writeHead(404)
+                res.end('nope')
+            })
+            let port = await listenPort(srv)
+            let other = 'OTHER-DOWNLOAD-SECRET-55aa'
+            let original = null
+            let id = axios.interceptors.response.use(null, (err) => {
+                original = err
+                return Promise.reject(err)
+            })
+            let pending = null
+            try {
+                pending = settle(WDwloadFile(`http://127.0.0.1:${port}/hold?sig=${other}`, path.join(fdOf('agentHold'), 'abc.bin')))
+                await waitFor(() => held !== null, 'the first download to reach the server')
+                let r = await settle(WDwloadFile(`http://127.0.0.1:${port}/miss`, path.join(fdOf('agentMiss'), 'abc.bin')))
+                assert.strict.deepEqual([r.ok, r.err.response.status], [false, 404])
+                assert.ok(texts(original).includes(other), 'precondition: the live axios error can reach the other download through the shared agent')
+                assertNoSecret(r.err, [other])
+                assert.ok(r.err !== original, 'an error that refers to a shared agent is rejected as a copy, even with nothing of its own to mask')
+            }
+            finally {
+                axios.interceptors.response.eject(id)
+                if (held !== null) {
+                    held.end()
+                }
+                if (pending !== null) {
+                    await pending
+                }
+                await closeSrv(srv)
             }
         })
 

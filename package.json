@@ -1,6 +1,6 @@
 {
   "name": "w-dwload-file",
-  "version": "1.0.86",
+  "version": "1.0.87",
   "description": "以HTTP下載檔案並回報進度之工具",
   "main": "dist/w-dwload-file.umd.js",
   "dependencies": {
