@@ -6,6 +6,8 @@ import crypto from 'crypto'
 import assert from 'assert'
 import util from 'util'
 import { Readable } from 'stream'
+import { getEventListeners } from 'events'
+import { mock } from 'node:test'
 import axios from 'axios'
 import getOptReader from 'wsemi/src/getOptReader.mjs'
 import fsChkFileTarget from 'wsemi/src/fsChkFileTarget.mjs'
@@ -89,6 +91,14 @@ async function whilePending(pm, cond, what) {
     await waitFor(() => done || cond(), what)
     assert.ok(!done, `the download settled while waiting for: ${what}`)
 }
+
+
+//listenPort與closeSrv, 案例自建之本機服務
+let listenPort = (srv) => new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve(srv.address().port)))
+let closeSrv = (srv) => new Promise((resolve) => {
+    srv.close(resolve)
+    srv.closeAllConnections()
+})
 
 
 describe('api-WDwloadFile', function() {
@@ -229,7 +239,7 @@ describe('api-WDwloadFile', function() {
             assert.ok(b.calls.every((v) => Number.isFinite(v[0])), 'prog should be finite')
         })
 
-        it('an invalid content-length (negative, fractional, non-numeric, empty, 0) is an unknown total (na 0); a valid one is the total', async function() {
+        it('only a content-length of decimal digits, above 0 and a safe integer, is the total; any other (signed, fractional, exponent, hex, with spaces, several values, too large, 0) is an unknown total (na 0)', async function() {
 
             //FakeIncoming, 不經網路之回應本體(http.IncomingMessage之子類, 內容於建構時備妥); axios.get以替身回傳之, 不發出請求
             class FakeIncoming extends http.IncomingMessage {
@@ -247,9 +257,10 @@ describe('api-WDwloadFile', function() {
             axios.get = async function() {
                 return { status: 200, headers: { 'content-length': cl }, data: new FakeIncoming(body) }
             }
+            let bad = ['-5', '-0.5', '3.5', '4.0', '1e2', '+4', ' 4 ', '4 ', '4, 4', '4,4', '0x4', 'abc', '4a', '', '0', '00', '9007199254740992']
             let got = []
             try {
-                for (let v of ['-5', '-0.5', 'abc', '', '0', '4']) {
+                for (let v of [...bad, '4']) {
                     cl = v
                     let fp = path.join(fdOf('clFake'), 'abc.bin')
                     let { r, calls } = await run(server.urls.bytes(1), fp)
@@ -262,13 +273,9 @@ describe('api-WDwloadFile', function() {
                 axios.get = get
             }
 
-            //無效或0: 總量未知, 處理中為(0, 已下載量, 0)(na不為負數或小數), 完成後(100, 4, 4); 有效之'4': 總量為4, 處理中為(99, 4, 4)
+            //無效或0: 總量未知, 處理中為(0, 已下載量, 0)(na不為負數或小數, prog不超過99), 完成後(100, 4, 4); 有效之'4': 總量為4, 處理中為(99, 4, 4)
             assert.strict.deepEqual(got, [
-                ['-5', [[0, 4, 0], [100, 4, 4]]],
-                ['-0.5', [[0, 4, 0], [100, 4, 4]]],
-                ['abc', [[0, 4, 0], [100, 4, 4]]],
-                ['', [[0, 4, 0], [100, 4, 4]]],
-                ['0', [[0, 4, 0], [100, 4, 4]]],
+                ...bad.map((v) => [v, [[0, 4, 0], [100, 4, 4]]]),
                 ['4', [[99, 4, 4], [100, 4, 4]]],
             ])
             assert.strict.deepEqual(server.requests.length, 0, 'no request should be sent')
@@ -406,34 +413,6 @@ describe('api-WDwloadFile', function() {
             assert.strict.deepEqual(names(fp), ['abc.bin', 'real.bin'])
         })
 
-        it('a funProg that throws only at the final report rejects with that error, but the complete file is already saved, no temp file left', async function() {
-            let url = server.urls.mp4
-            let fp = mkOld('funProgFinalThrow')
-            let funProg = (prog) => {
-                if (prog === 100) {
-                    throw new Error('funProg final failed')
-                }
-            }
-            let r = await settle(WDwloadFile(url, fp, { funProg }))
-            assert.strict.deepEqual(r.ok, false)
-            assert.strict.deepEqual(r.err.message, 'funProg final failed')
-            assert.strict.deepEqual(sha256(fs.readFileSync(fp)), SAMPLE.sha256)
-            assert.strict.deepEqual(names(fp), ['abc.bin'])
-        })
-
-        it('a funProg that throws rejects with that error, existing file intact, no temp file left', async function() {
-            let url = server.urls.mp4
-            let fp = mkOld('funProgThrow')
-            let funProg = () => {
-                throw new Error('funProg failed')
-            }
-            let r = await settle(WDwloadFile(url, fp, { funProg }))
-            assert.strict.deepEqual(r.ok, false)
-            assert.strict.deepEqual(r.err.message, 'funProg failed')
-            assertOld(fp)
-            assert.strict.deepEqual(names(fp), ['abc.bin'])
-        })
-
         it('timeout during the transfer rejects, existing file intact, no temp file left', async function() {
             let url = server.urls.gate
             let fp = mkOld('stall')
@@ -500,44 +479,393 @@ describe('api-WDwloadFile', function() {
             assert.strict.deepEqual(names(fp), ['abc.bin'])
         })
 
-        it('the temporary file cannot be created while the server still holds the response: the connection is released by the client', async function() {
-            let url = server.urls.gate
-            let fp = mkOld('tmpFailClose')
-            let gate = server.armGate()
+        //axios設有maxContentLength時, 未壓縮之回應本體外另包一層串流, 只銷毀該層不會結束連線
+        for (let maxContentLength of [-1, 1000000000]) {
+            it(`the temporary file cannot be created while the server still holds the response: the connection is released by the client (axios maxContentLength ${maxContentLength})`, async function() {
+                let url = server.urls.gate
+                let fp = mkOld('tmpFailClose')
+                let gate = server.armGate()
+                let mcl = axios.defaults.maxContentLength
+                axios.defaults.maxContentLength = maxContentLength
 
-            //注入失敗: 暫存檔開檔時拋錯
-            let openSync = fs.openSync
-            fs.openSync = function(p, ...args) {
-                if (typeof p === 'string' && p.endsWith('.tmp')) {
-                    throw new Error('injected open failure')
+                //注入失敗: 暫存檔開檔時拋錯
+                let openSync = fs.openSync
+                fs.openSync = function(p, ...args) {
+                    if (typeof p === 'string' && p.endsWith('.tmp')) {
+                        throw new Error('injected open failure')
+                    }
+                    return openSync.call(fs, p, ...args)
                 }
-                return openSync.call(fs, p, ...args)
-            }
-            let pm = null
-            let r = null
-            let released = null
+                let pm = null
+                let r = null
+                let released = null
+                try {
+                    pm = settle(WDwloadFile(url, fp))
+                    await Promise.race([gate.reached, pm]) //本案預期下載會在扣住回應期間失敗, 兩者先到者皆可
+
+                    //下載於伺服端仍在等放行(閘門未放行)時即失敗(不等3秒內之放行); 未失敗則判為'pending'
+                    r = await Promise.race([pm, new Promise((resolve) => setTimeout(() => resolve('pending'), 3000))])
+
+                    //此時連線須已由用戶端關閉(回應之close事件); 未關閉則2秒後視為否
+                    released = await Promise.race([
+                        gate.closed.then(() => true),
+                        new Promise((resolve) => setTimeout(() => resolve(false), 2000)),
+                    ])
+                }
+                finally {
+                    fs.openSync = openSync
+                    axios.defaults.maxContentLength = mcl
+                    gate.release()
+                }
+                await pm
+                assert.strict.deepEqual(r, { ok: false, err: 'failed to create the temporary file' })
+                assert.strict.deepEqual(released, true, 'the client should close the connection when it gives up')
+                assertOld(fp)
+                assert.strict.deepEqual(names(fp), ['abc.bin'])
+            })
+        }
+
+    })
+
+
+    describe('funProg never affects the download (規則帳本R4)', function() {
+
+        //MSG與SAFE, funProg失敗時之固定訊息與其摘要(不含拋出值)
+        let MSG = '[w-dwload-file WDwloadFile] opt.funProg threw or rejected: the download is not affected, and only the first failure is reported'
+        let SAFE = { fn: 'w-dwload-file WDwloadFile', reason: 'failed', key: 'funProg' }
+
+        //collectUnhandled, 執行fun期間收集未處理之拒絕(mocha不因此判敗)
+        async function collectUnhandled(fun) {
+            let unhandled = []
+            let collect = (reason) => unhandled.push(reason)
+            process.on('unhandledRejection', collect)
             try {
-                pm = settle(WDwloadFile(url, fp))
-                await Promise.race([gate.reached, pm]) //本案預期下載會在扣住回應期間失敗, 兩者先到者皆可
+                await fun()
 
-                //下載於伺服端仍在等放行(閘門未放行)時即失敗(不等3秒內之放行); 未失敗則判為'pending'
-                r = await Promise.race([pm, new Promise((resolve) => setTimeout(() => resolve('pending'), 3000))])
-
-                //此時連線須已由用戶端關閉(回應之close事件); 未關閉則2秒後視為否
-                released = await Promise.race([
-                    gate.closed.then(() => true),
-                    new Promise((resolve) => setTimeout(() => resolve(false), 2000)),
-                ])
+                //讓出事件迴圈, 使未處理之拒絕得以回報
+                await new Promise((resolve) => setImmediate(resolve))
+                await new Promise((resolve) => setImmediate(resolve))
             }
             finally {
-                fs.openSync = openSync
-                gate.release()
+                process.off('unhandledRejection', collect)
             }
-            await pm
-            assert.strict.deepEqual(r, { ok: false, err: 'failed to create the temporary file' })
-            assert.strict.deepEqual(released, true, 'the client should close the connection when it gives up')
-            assertOld(fp)
-            assert.strict.deepEqual(names(fp), ['abc.bin'])
+            return unhandled
+        }
+
+        //THROWN, 拋出或拒絕之值: 錯誤物件, 以及null、undefined等假值
+        let THROWN = [['an Error', new Error('progress failed')], ['a string', 'progress failed'], ['null', null], ['undefined', undefined], ['an empty string', ''], ['0', 0], ['false', false]]
+
+        for (let [how, mk] of [['throws', (v) => () => {
+            throw v
+        }], ['returns a promise rejected with', (v) => () => Promise.reject(v)]]) {
+            it(`a funProg that ${how} an Error, a string, null, undefined, "", 0 or false: resolves "ok", the existing file is replaced by the complete one, later reports are still made, and the failure is reported once`, async function() {
+                for (let [name, v] of THROWN) {
+                    let url = server.urls.mp4
+                    let fp = mkOld('funProgFail')
+                    let calls = []
+                    let logs = []
+                    let r = null
+                    let fail = mk(v)
+                    let unhandled = await collectUnhandled(async () => {
+                        r = await settle(WDwloadFile(url, fp, {
+                            funProg: (...args) => {
+                                calls.push(args)
+                                return fail()
+                            },
+                            funLog: (...args) => logs.push(args),
+                        }))
+                    })
+                    assert.strict.deepEqual(r, { ok: true, value: 'ok' }, name)
+                    assert.strict.deepEqual(sha256(fs.readFileSync(fp)), SAMPLE.sha256, name)
+                    assert.strict.deepEqual(names(fp), ['abc.bin'], name)
+
+                    //第1塊之回報失敗後, 完成時之回報仍照常
+                    assert.ok(calls.length >= 2, `${name}: ${calls.length} call(s)`)
+                    assert.strict.deepEqual(calls[calls.length - 1], [100, SAMPLE.size, SAMPLE.size], name)
+
+                    //每次下載只印一次: 固定訊息、摘要、原錯誤值
+                    assert.strict.deepEqual(logs.length, 1, name)
+                    assert.strict.deepEqual(logs[0].slice(0, 2), [MSG, SAFE], name)
+                    assert.strict.deepEqual(logs[0][2] instanceof Error ? logs[0][2].message : logs[0][2], v instanceof Error ? v.message : v, name)
+                    assert.strict.deepEqual(unhandled, [], name)
+                }
+            })
+        }
+
+        it('a funProg that throws only at the final report: resolves "ok" and the file is complete', async function() {
+            let fp = mkOld('funProgFinal')
+            let logs = []
+            let funProg = (prog) => {
+                if (prog === 100) {
+                    throw new Error('final failed')
+                }
+            }
+            let r = await settle(WDwloadFile(server.urls.mp4, fp, { funProg, funLog: (...args) => logs.push(args) }))
+            assert.strict.deepEqual(r, { ok: true, value: 'ok' })
+            assert.strict.deepEqual(sha256(fs.readFileSync(fp)), SAMPLE.sha256)
+            assert.strict.deepEqual(logs.map((v) => [v[0], v[2].message]), [[MSG, 'final failed']])
+        })
+
+        it('a funProg that throws in a report delayed by the throttle (called from a timer): no uncaught exception, resolves "ok"', async function() {
+            let calls = []
+            let srv = http.createServer(async (req, res) => {
+                res.writeHead(200, { 'Content-Length': 6 })
+                res.write('ab')
+                await waitFor(() => calls.length >= 1, 'the first report')
+                res.write('cd') //節流期間內之第2塊: 其回報排入尾端計時器
+                await waitFor(() => calls.length >= 2, 'the delayed report')
+                res.end('ef')
+            })
+            let port = await listenPort(srv)
+            let logs = []
+            try {
+                let fp = path.join(fdOf('funProgTimer'), 'abc.bin')
+                let funProg = (...args) => {
+                    calls.push(args)
+                    throw new Error('progress failed')
+                }
+                let r = await settle(WDwloadFile(`http://127.0.0.1:${port}/a.bin`, fp, { funProg, funLog: (...args) => logs.push(args) }))
+                assert.strict.deepEqual(r, { ok: true, value: 'ok' })
+                assert.strict.deepEqual(fs.readFileSync(fp, 'utf8'), 'abcdef')
+            }
+            finally {
+                await closeSrv(srv)
+            }
+            assert.strict.deepEqual([calls[0], calls[1], calls[calls.length - 1]], [[33, 2, 6], [66, 4, 6], [100, 6, 6]])
+            assert.strict.deepEqual(logs.length, 1)
+        })
+
+        it('without funLog the failure goes to console.warn once, as the fixed message and the masked error; opt.debug is not needed', async function() {
+            let warn = console.warn
+            let outs = []
+            console.warn = (...args) => outs.push(args)
+            try {
+                let opt = {
+                    headers: { Authorization: 'Bearer WARN-a1b2c3d4' },
+                    funProg: () => {
+                        throw new Error('failed with WARN-a1b2c3d4')
+                    },
+                }
+                assert.strict.deepEqual(await dl(server.urls.mp4, path.join(fdOf('funProgWarn'), 'abc.bin'), opt), 'ok')
+            }
+            finally {
+                console.warn = warn
+            }
+            assert.strict.deepEqual(outs.length, 1)
+            assert.strict.deepEqual([outs[0].length, outs[0][0], outs[0][1].message], [2, MSG, 'failed with ***'])
+            assert.ok(!util.inspect(outs[0], { depth: Infinity, showHidden: true }).includes('WARN-a1b2c3d4'))
+        })
+
+        it('a funLog that itself throws or rejects does not affect the download either', async function() {
+            for (let funLog of [() => {
+                throw new Error('log failed')
+            }, async () => {
+                throw new Error('log failed')
+            }]) {
+                let fp = mkOld('funLogFail')
+                let r = null
+                let unhandled = await collectUnhandled(async () => {
+                    r = await settle(WDwloadFile(server.urls.mp4, fp, {
+                        funLog,
+                        funProg: () => {
+                            throw new Error('progress failed')
+                        },
+                    }))
+                })
+                assert.strict.deepEqual([r, unhandled], [{ ok: true, value: 'ok' }, []])
+                assert.strict.deepEqual(sha256(fs.readFileSync(fp)), SAMPLE.sha256)
+            }
+        })
+
+        it('each report calls funProg with (prog, nn, na) and no this; a funProg that works prints nothing', async function() {
+            let seen = []
+            let logs = []
+            let funProg = function(...args) {
+                seen.push([this, args.length])
+                return { then: () => seen.push('then') } //一般thenable: 不呼叫其then
+            }
+            assert.strict.deepEqual(await dl(server.urls.bytes(1), path.join(fdOf('funProgArgs'), 'abc.bin'), { funProg, funLog: (...args) => logs.push(args) }), 'ok')
+            assert.strict.deepEqual(seen, [[undefined, 3], [undefined, 3]])
+            assert.strict.deepEqual(logs, [])
+        })
+
+    })
+
+
+    describe('fp is fixed when the function is called, and its folder is the one of the platform (規則帳本R4)', function() {
+
+        it('a relative fp: changing the working folder after the request is sent does not move the download', async function() {
+            let fdA = fdOf('cwdA')
+            let fdB = fdOf('cwdB')
+            fs.mkdirSync(fdA, { recursive: true })
+            fs.mkdirSync(fdB, { recursive: true })
+            fs.writeFileSync(path.join(fdB, 'abc.bin'), OLD)
+            let cwd = process.cwd()
+            let gate = server.armGate()
+            let pm = null
+            try {
+                process.chdir(fdA)
+                pm = settle(WDwloadFile(server.urls.gate, 'abc.bin'))
+                process.chdir(fdB)
+                await atGate(gate, pm)
+                await whilePending(pm, () => fs.readdirSync(fdA).length > 0 || fs.readdirSync(fdB).length > 1, 'the temporary file')
+                assert.strict.deepEqual([fs.readdirSync(fdA).length, fs.readdirSync(fdB)], [1, ['abc.bin']], 'the temporary file is in the first folder')
+            }
+            finally {
+                gate.release()
+                await pm
+                process.chdir(cwd)
+            }
+            assert.strict.deepEqual(await pm, { ok: true, value: 'ok' })
+            assert.strict.deepEqual(sha256(fs.readFileSync(path.join(fdA, 'abc.bin'))), SAMPLE.sha256)
+            assertOld(path.join(fdB, 'abc.bin'))
+            assert.strict.deepEqual([fs.readdirSync(fdA), fs.readdirSync(fdB)], [['abc.bin'], ['abc.bin']])
+        })
+
+        it('a relative fp while the working folder is gone rejects with a fixed message before the request', async function() {
+            let fp = path.relative(process.cwd(), path.join(fdOf('cwdGone'), 'abc.bin')) //未擋下時亦只寫入測試暫存夾
+            let cwd = process.cwd
+            process.cwd = () => {
+                throw Object.assign(new Error('ENOENT: no such file or directory, uv_cwd'), { code: 'ENOENT' })
+            }
+            let r = null
+            try {
+                r = await settle(WDwloadFile(server.urls.mp4, fp))
+            }
+            finally {
+                process.cwd = cwd
+            }
+            assert.strict.deepEqual(r, { ok: false, err: 'invalid fp: must be under a folder' })
+            assert.strict.deepEqual(server.requests.length, 0, 'no request should be sent')
+        })
+
+        //withFakeFs, 期間fs之同步函數全為替身(dirs、files為既存者, 其餘不存在), 不碰磁碟與網路; 開檔一律拋錯, 使下載止於建立暫存檔
+        //posix為true時另把path與process.platform換成POSIX者、工作目錄換成cwdPosix
+        //回傳{ r, mkdirs(建立之資料夾), opens(開檔之路徑) }
+        async function withFakeFs({ dirs, files = [], posix = false, cwdPosix = '/w' }, fp) {
+            let resolvePosix = path.posix.resolve
+            let key = (p) => posix ? resolvePosix(cwdPosix, String(p)) : String(p).replace(/\//g, '\\').replace(/\\+$/, '')
+            let ds = new Set(dirs.map(key))
+            let fsets = new Set(files.map(key))
+            let mkdirs = []
+            let opens = []
+            let stat = (p) => {
+                let isDir = ds.has(key(p))
+                if (!isDir && !fsets.has(key(p))) {
+                    throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+                }
+                let no = () => false
+                return { mode: 0o666, isDirectory: () => isDir, isFile: () => !isDir, isSymbolicLink: no, isFIFO: no, isSocket: no, isCharacterDevice: no, isBlockDevice: no }
+            }
+            let stubs = {
+                statSync: stat,
+                lstatSync: stat,
+                mkdirSync: (p) => {
+                    mkdirs.push(p)
+                    ds.add(key(p))
+                },
+                openSync: (p) => {
+                    opens.push(p)
+                    throw new Error('stop here')
+                },
+            }
+            let saved = {}
+            for (let k of Object.keys(fs)) {
+                if (typeof fs[k] === 'function' && k.endsWith('Sync')) {
+                    saved[k] = fs[k]
+                    fs[k] = stubs[k] || (() => {
+                        throw new Error(`unexpected fs.${k}`)
+                    })
+                }
+            }
+            let savedPath = {}
+            let platform = Object.getOwnPropertyDescriptor(process, 'platform')
+            let cwd = process.cwd
+            let get = axios.get
+            axios.get = async () => ({ status: 200, headers: {}, data: Readable.from(['ok']) })
+            if (posix) {
+                for (let k of ['basename', 'dirname', 'extname', 'format', 'isAbsolute', 'join', 'normalize', 'parse', 'relative', 'resolve', 'toNamespacedPath', 'sep', 'delimiter']) {
+                    savedPath[k] = path[k]
+                }
+                let px = { ...path.posix }
+                for (let k of Object.keys(savedPath)) {
+                    path[k] = px[k]
+                }
+                Object.defineProperty(process, 'platform', { ...platform, value: 'linux' })
+                process.cwd = () => cwdPosix
+            }
+            try {
+                let r = await settle(WDwloadFile(server.urls.mp4, fp))
+                return { r, mkdirs, opens }
+            }
+            finally {
+                Object.assign(fs, saved)
+                Object.assign(path, savedPath)
+                Object.defineProperty(process, 'platform', platform)
+                process.cwd = cwd
+                axios.get = get
+            }
+        }
+
+        it('where "\\" is an ordinary character of a file name (POSIX, by stand-in): the folder of fp is the part before the last "/", no extra folder is created, and the temporary file keeps the file name as its prefix', async function() {
+            //[說明, fp, 既存資料夾, 既存檔, 建立之資料夾, 暫存檔]
+            let cases = [
+                ['a file named a exists', 'a\\b.txt', ['/', '/w'], ['/w/a'], [], /^\/w\/a_b\.txt\.\d+\.\w{8}\.tmp$/],
+                ['nothing named a', 'a\\b.txt', ['/', '/w'], [], [], /^\/w\/a_b\.txt\.\d+\.\w{8}\.tmp$/],
+                ['absolute, folder missing', '/w/sub/a\\b.txt', ['/', '/w'], [], ['/w/sub'], /^\/w\/sub\/a_b\.txt\.\d+\.\w{8}\.tmp$/],
+                ['".." is kept as written, for the system to resolve through links', 'link/../c.txt', ['/', '/w', '/w/link'], [], [], /^\/w\/link\/\.\.\/c\.txt\.\d+\.\w{8}\.tmp$/],
+                ['absolute, ".." kept as written', '/w/link/../c.txt', ['/', '/w', '/w/link'], [], [], /^\/w\/link\/\.\.\/c\.txt\.\d+\.\w{8}\.tmp$/],
+                ['plain name', 'c.txt', ['/', '/w'], [], [], /^\/w\/c\.txt\.\d+\.\w{8}\.tmp$/],
+                ['the working folder is the root', 'c.txt', ['/'], [], [], /^\/(?:\.\/)?c\.txt\.\d+\.\w{8}\.tmp$/, '/'],
+                ['the working folder is the root, name starts with "\\"', '\\b.txt', ['/'], [], [], /^\/(?:\.\/)?_b\.txt\.\d+\.\w{8}\.tmp$/, '/'],
+            ]
+            for (let [title, fp, dirs, files, mkdirs, re, cwdPosix] of cases) {
+                let t = await withFakeFs({ dirs, files, posix: true, cwdPosix }, fp)
+                assert.strict.deepEqual(t.r, { ok: false, err: 'failed to create the temporary file' }, title)
+                assert.strict.deepEqual(t.mkdirs, mkdirs, title)
+                assert.ok(t.opens.length === 1 && re.test(t.opens[0]), `${title}: ${t.opens}`)
+            }
+        })
+
+        it('a UNC path written with "/" (Windows, by stand-in): the folder of fp is path.win32.dirname of it, not created when it exists', async function() {
+            if (process.platform !== 'win32') {
+                this.skip()
+            }
+            let fp = '//wdf-fake/share/dir/out.bin'
+            let fd = path.win32.dirname(path.win32.resolve(fp))
+            assert.strict.deepEqual(fd, '\\\\wdf-fake\\share\\dir')
+            for (let [dirs, mkdirs] of [[['//wdf-fake/share', fd], []], [['//wdf-fake/share'], [fd]]]) {
+                let t = await withFakeFs({ dirs }, fp)
+                assert.strict.deepEqual(t.r, { ok: false, err: 'failed to create the temporary file' })
+                assert.strict.deepEqual(t.mkdirs, mkdirs)
+                assert.strict.deepEqual(t.opens.map((v) => path.win32.dirname(v)), [fd])
+            }
+        })
+
+        it('an existing fp with the read-only attribute (Windows) rejects with the fixed message before the request; other platforms are not checked', async function() {
+            if (process.platform !== 'win32') {
+                this.skip()
+            }
+            let fp = mkOld('readOnly')
+            fs.chmodSync(fp, 0o444)
+            let platform = Object.getOwnPropertyDescriptor(process, 'platform')
+            try {
+                let r = await settle(WDwloadFile(server.urls.mp4, fp))
+                assert.strict.deepEqual(r, { ok: false, err: 'failed to save the file to fp' })
+                assert.strict.deepEqual(server.requests.length, 0, 'no request should be sent')
+                assertOld(fp)
+                assert.strict.deepEqual(names(fp), ['abc.bin'])
+
+                //其他平台(以替身改平台名稱): 唯讀不妨礙取代, 不檢查, 請求照送
+                Object.defineProperty(process, 'platform', { ...platform, value: 'linux' })
+                await settle(WDwloadFile(server.urls.mp4, fp))
+                Object.defineProperty(process, 'platform', platform)
+                assert.strict.deepEqual(server.requests.length, 1, 'the request should be sent')
+            }
+            finally {
+                Object.defineProperty(process, 'platform', platform)
+                fs.chmodSync(fp, 0o666)
+            }
         })
 
     })
@@ -1050,13 +1378,6 @@ describe('api-WDwloadFile', function() {
             }
         }
 
-        //listenPort與closeSrv, 案例自建之本機服務
-        let listenPort = (srv) => new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve(srv.address().port)))
-        let closeSrv = (srv) => new Promise((resolve) => {
-            srv.close(resolve)
-            srv.closeAllConnections()
-        })
-
         it('status error (404): no credential anywhere in the rejection value; code, status, axios identity and the response body stay', async function() {
             let url = `${server.urls.status(404)}?token=${SEC.query}`
 
@@ -1158,16 +1479,38 @@ describe('api-WDwloadFile', function() {
             }
         })
 
-        //fail, funProg於傳輸中('transfer')或最後一次回報('final')拋出訊息為message之錯誤, 回傳拒絕值
-        async function failIn(at, url, message, opt = {}) {
-            let funProg = (prog) => {
-                if (at === 'transfer' || prog === 100) {
-                    throw new Error(message)
-                }
+        //failWrite, 使寫檔以thrown失敗(寫入流之替身), 回傳下載之落定結果
+        async function failWrite(url, fp, thrown, opt = {}) {
+            let createWriteStream = fs.createWriteStream
+            fs.createWriteStream = function(...args) {
+                let ws = createWriteStream.apply(fs, args)
+                ws._write = (chunk, enc, cb) => cb(thrown)
+                ws._writev = null
+                return ws
             }
-            let r = await settle(WDwloadFile(url, path.join(fdOf('maskWhere'), 'abc.bin'), { ...opt, funProg }))
-            assert.strict.deepEqual(r.ok, false, at)
-            return r.err
+            try {
+                return await settle(WDwloadFile(url, fp, opt))
+            }
+            finally {
+                fs.createWriteStream = createWriteStream
+            }
+        }
+
+        //failIn, 帶訊息message之錯誤自兩個出口交出: 'transfer'為傳輸中寫檔失敗之拒絕值, 'report'為funProg拋錯時交給funLog之細節(下載本身成功)
+        async function failIn(at, url, message, opt = {}) {
+            let fp = path.join(fdOf('maskWhere'), 'abc.bin')
+            if (at === 'transfer') {
+                let r = await failWrite(url, fp, new Error(message), opt)
+                assert.strict.deepEqual(r.ok, false, at)
+                return r.err
+            }
+            let logs = []
+            let funProg = () => {
+                throw new Error(message)
+            }
+            assert.strict.deepEqual(await dl(url, fp, { ...opt, funProg, funLog: (...args) => logs.push(args) }), 'ok')
+            assert.strict.deepEqual(logs.length, 1, at)
+            return logs[0][2]
         }
 
         it('every credential the request used (URL userinfo and query, caller headers, cookies, axios defaults, Set-Cookie) is replaced, and other text stays', async function() {
@@ -1186,10 +1529,10 @@ describe('api-WDwloadFile', function() {
             let want = 'acct [user-acct-77] pass [***] q [***] hdr [***] ck [***] [***] def [***] srv [***] path [/files] trace [TRACE-open-1]'
             axios.defaults.headers.common['X-Api-Key'] = 'DEFK-h7g8f9'
             try {
-                for (let at of ['transfer', 'final']) {
-                    let err = await failIn(at, u.href, message, opt)
-                    assert.strict.deepEqual(err.message, want, at)
-                }
+                assert.strict.deepEqual((await failIn('transfer', u.href, message, opt)).message, want)
+
+                //交給funLog之細節另遮單獨帳號(wsemi之細節清單)
+                assert.strict.deepEqual((await failIn('report', u.href, message, opt)).message, want.replace('user-acct-77', '***'))
             }
             finally {
                 delete axios.defaults.headers.common['X-Api-Key']
@@ -1204,7 +1547,7 @@ describe('api-WDwloadFile', function() {
                 return config
             })
             try {
-                for (let at of ['transfer', 'final']) {
+                for (let at of ['transfer', 'report']) {
                     let err = await failIn(at, url, `given [AUTH-p4a5s6] sent [SIGNED-u1i2o3] host [${host}]`, { headers: { Authorization: 'Bearer AUTH-p4a5s6' } })
                     assert.strict.deepEqual(err.message, `given [***] sent [***] host [${host}]`, at)
                 }
@@ -1247,46 +1590,36 @@ describe('api-WDwloadFile', function() {
             assertNoSecret(r.err, SENT)
         })
 
-        it('an error thrown by funProg is masked too, during the transfer and at the final report; its code stays', async function() {
+        it('an error that is not from axios is masked too, both in the rejection value and in what is printed when funProg fails; its code stays', async function() {
             let url = `${server.urls.mp4}?token=${SEC.query}`
-            for (let at of ['transfer', 'final']) {
-                let funProg = (prog) => {
-                    if (at === 'transfer' || prog === 100) {
-                        let err = new Error(`cannot report for Bearer ${SEC.bearer} at /a?token=${SEC.query}`)
-                        err.code = 'EFUNPROG'
-                        err.sent = headers()
-                        throw err
-                    }
-                }
-                let r = await settle(WDwloadFile(url, path.join(fdOf('maskFun'), 'abc.bin'), { funProg, headers: headers() }))
-                assert.strict.deepEqual([r.ok, r.err.code], [false, 'EFUNPROG'], at)
-                assert.ok(r.err.message.startsWith('cannot report for '), at)
-                assertNoSecret(r.err, SENT, at)
+            let mkErr = () => Object.assign(new Error(`cannot report for Bearer ${SEC.bearer} at /a?token=${SEC.query}`), { code: 'EOUTSIDE', sent: headers() })
+
+            let r = await failWrite(url, path.join(fdOf('maskFun'), 'abc.bin'), mkErr(), { headers: headers() })
+            assert.strict.deepEqual([r.ok, r.err.code], [false, 'EOUTSIDE'])
+            assert.ok(r.err.message.startsWith('cannot report for '))
+            assertNoSecret(r.err, SENT)
+
+            let logs = []
+            let funProg = () => {
+                throw mkErr()
             }
+            await dl(url, path.join(fdOf('maskFun'), 'abc.bin'), { funProg, funLog: (...args) => logs.push(args), headers: headers() })
+            assert.strict.deepEqual([logs.length, logs[0][2].code], [1, 'EOUTSIDE'])
+            assert.ok(logs[0][2].message.startsWith('cannot report for '))
+            assertNoSecret(logs[0], SENT)
         })
 
         it('an error or value with nothing to mask, and no shared agent or socket in it, is rejected as the very same one', async function() {
             let url = `${server.urls.mp4}?token=${SEC.query}`
-            let cases = [['transfer', new Error('funProg failed')], ['transfer', 'plain text'], ['final', new Error('funProg failed')], ['final', 'plain text'], ['final', null]]
-            for (let [at, thrown] of cases) {
-                let funProg = (prog) => {
-                    if (at === 'transfer' || prog === 100) {
-                        throw thrown
-                    }
-                }
-                let r = await settle(WDwloadFile(url, path.join(fdOf('maskSame'), 'abc.bin'), { funProg, headers: headers() }))
-                assert.ok(r.ok === false && r.err === thrown, `${at}, ${typeof thrown}`)
+            for (let thrown of [new Error('write failed'), 'plain text']) {
+                let r = await failWrite(url, path.join(fdOf('maskSame'), 'abc.bin'), thrown, { headers: headers() })
+                assert.ok(r.ok === false && r.err === thrown, typeof thrown)
             }
 
             //自帶response.data串流之非axios錯誤, 無可遮時連串流物件亦不換
             let data = Readable.from(['x'])
-            let thrown = Object.assign(new Error('funProg failed'), { response: { data } })
-            let r = await settle(WDwloadFile(url, path.join(fdOf('maskSame'), 'abc.bin'), {
-                headers: headers(),
-                funProg: () => {
-                    throw thrown
-                },
-            }))
+            let thrown = Object.assign(new Error('write failed'), { response: { data } })
+            let r = await failWrite(url, path.join(fdOf('maskSame'), 'abc.bin'), thrown, { headers: headers() })
             assert.ok(r.ok === false && r.err === thrown && r.err.response.data === data, 'the error and its stream stay the same')
         })
 
@@ -1326,7 +1659,7 @@ describe('api-WDwloadFile', function() {
             }
         })
 
-        //withFetch, 期間改用axios之fetch adapter(回應本體為Web ReadableStream): 建置產物內嵌之axios即走此, 其餘案走Node之http adapter
+        //withFetch, 期間改用axios之fetch adapter(回應本體為Web ReadableStream), 其餘案走Node之http adapter
         async function withFetch(fun) {
             let adapter = axios.defaults.adapter
             axios.defaults.adapter = 'fetch'
@@ -1357,7 +1690,7 @@ describe('api-WDwloadFile', function() {
             })
         })
 
-        it('with the fetch adapter: a cut transfer and a throwing funProg reject with their own error, the existing file stays, no temp file and no unhandled rejection is left', async function() {
+        it('with the fetch adapter: a cut transfer and a failed write reject with their own error, the existing file stays, no temp file and no unhandled rejection is left', async function() {
             //放棄已出錯之Web串流時cancel()回拒絕的Promise, 未接住者於使用端即未處理之拒絕(預設使行程結束); mocha不因此判敗, 故自行收集
             let unhandled = new Set()
             let collect = (reason) => unhandled.add(reason)
@@ -1373,13 +1706,10 @@ describe('api-WDwloadFile', function() {
                         assert.strict.deepEqual(names(fp), ['abc.bin'])
                     }
 
-                    let thrown = new Error('funProg failed')
+                    let thrown = new Error('write failed')
                     let fp = mkOld('fetchFun')
-                    let funProg = () => {
-                        throw thrown
-                    }
-                    let r = await settle(WDwloadFile(server.urls.mp4, fp, { funProg }))
-                    assert.ok(r.ok === false && r.err === thrown, `the funProg error itself, got ${r.err?.message}`)
+                    let r = await failWrite(server.urls.mp4, fp, thrown)
+                    assert.ok(r.ok === false && r.err === thrown, `the write error itself, got ${r.err?.message}`)
                     assertOld(fp)
                     assert.strict.deepEqual(names(fp), ['abc.bin'])
                 })
@@ -1392,6 +1722,23 @@ describe('api-WDwloadFile', function() {
             finally {
                 process.off('unhandledRejection', collect)
             }
+        })
+
+        it('with the fetch adapter the total is unknown while downloading (na 0), even with a content-length, and a throwing funProg does not affect the download', async function() {
+            await withFetch(async () => {
+                let fp = mkOld('fetchTotal')
+                let calls = []
+                let logs = []
+                let funProg = (...args) => {
+                    calls.push(args)
+                    throw new Error('progress failed')
+                }
+                assert.strict.deepEqual(await dl(server.urls.mp4, fp, { funProg, funLog: (...args) => logs.push(args) }), 'ok')
+                assert.strict.deepEqual(sha256(fs.readFileSync(fp)), SAMPLE.sha256)
+                assert.ok(calls.length >= 2 && calls.slice(0, -1).every((v) => v[0] === 0 && v[1] > 0 && v[2] === 0), JSON.stringify(calls))
+                assert.strict.deepEqual(calls[calls.length - 1], [100, SAMPLE.size, SAMPLE.size])
+                assert.strict.deepEqual(logs.length, 1)
+            })
         })
 
         it('with the fetch adapter: a temporary file that cannot be created rejects with its fixed message and releases the connection', async function() {
@@ -1456,9 +1803,9 @@ describe('api-WDwloadFile', function() {
             let url = `${base}?sig=SIG-Aa11&BARE-Bb22&q=PLUS+SPACE+Cc33&p=PL+US/Ff=66&n=true-NOTBOOL-Ee55&t=true&f=FALSE&z=null&s=ab1&h=HASH-Dd44#frag`
             let message = `sig [SIG-Aa11] bare [BARE-Bb22] plus [PLUS SPACE Cc33] raw [PLUS+SPACE+Cc33] b64 [PL+US/Ff=66] nb [true-NOTBOOL-Ee55] hash [HASH-Dd44] bool [true] [FALSE] [null] short [ab1] at [${base}]`
             let want = `sig [***] bare [***] plus [***] raw [***] b64 [***] nb [***] hash [***] bool [true] [FALSE] [null] short [ab1] at [${base}]`
-            for (let at of ['transfer', 'final']) {
+            for (let at of ['transfer', 'report']) {
                 let err = await failIn(at, url, message)
-                assert.strict.deepEqual(err.message, want, at)
+                assert.strict.deepEqual(err.message, at === 'report' ? want.replace('[ab1]', '[***]') : want, at) //印出之細節自3字元起遮(wsemi之細節清單)
                 let err2 = await failIn(at, base, `at [${base}] [200] [cookie]`)
                 assert.strict.deepEqual(err2.message, `at [${base}] [200] [cookie]`, at)
             }
@@ -1471,7 +1818,7 @@ describe('api-WDwloadFile', function() {
             let want = 'a [***] b [***] c [***] d [***] e [***] f [***]'
             let wsemiText = maskDiagErr(new Error(message), getDiagSecrets({ urls: [url] }, { queryValues: 'all' })).message
             assert.strict.deepEqual(wsemiText, want, 'precondition: wsemi masks all of them')
-            for (let at of ['transfer', 'final']) {
+            for (let at of ['transfer', 'report']) {
                 let err = await failIn(at, url, message)
                 assert.strict.deepEqual(err.message, want, at)
             }
@@ -1577,12 +1924,12 @@ describe('api-WDwloadFile', function() {
                 if (title === 'token') {
                     [a, b] = [raw, sent.slice(0, -1)]
                 }
-                let err = await failIn('final', server.urls.mp4.replace('http://', `http://${raw}@`), `written [${a}] sent [${b}]`)
+                let err = await failIn('transfer', server.urls.mp4.replace('http://', `http://${raw}@`), `written [${a}] sent [${b}]`)
                 assert.strict.deepEqual(err.message, 'written [***] sent [***]', title)
             }
         })
 
-        it('query values of the url an interceptor rewrote are masked (status error and funProg error, fetch adapter)', async function() {
+        it('query values of the url an interceptor rewrote are masked (status error and transfer error, fetch adapter)', async function() {
             let id = axios.interceptors.request.use((config) => {
                 config.url = `${config.url}?added=ICPT-Hh8899`
                 return config
@@ -1595,7 +1942,7 @@ describe('api-WDwloadFile', function() {
                     assertNoSecret(r.err, ['ICPT-Hh8899'])
                     await r.err.response.data.cancel()
 
-                    let err = await failIn('final', server.urls.mp4, 'sent [ICPT-Hh8899]')
+                    let err = await failIn('transfer', server.urls.mp4, 'sent [ICPT-Hh8899]')
                     assert.strict.deepEqual(err.message, 'sent [***]')
                 })
             }
@@ -1612,8 +1959,15 @@ describe('api-WDwloadFile', function() {
                 assert.strict.deepEqual(server.requests.map(v => v.url), ['/status/404?k1=DPAR-Ii1122'])
                 assertNoSecret(r.err, ['DPAR-Ii1122'])
 
-                let err = await failIn('final', server.urls.mp4, 'sent [DPAR-Ii1122]', { maxRedirects: 0 })
+                let err = await failIn('transfer', server.urls.mp4, 'sent [DPAR-Ii1122]', { maxRedirects: 0 })
                 assert.strict.deepEqual(err.message, 'sent [***]')
+
+                await withFetch(async () => {
+                    let r2 = await settle(WDwloadFile(server.urls.status(404), path.join(fdOf('queryParams'), 'abc.bin')))
+                    assert.strict.deepEqual([r2.ok, r2.err.response.status], [false, 404])
+                    assertNoSecret(r2.err, ['DPAR-Ii1122'], 'fetch')
+                    await r2.err.response.data.cancel()
+                })
             }
             finally {
                 delete axios.defaults.params
@@ -1627,6 +1981,7 @@ describe('api-WDwloadFile', function() {
             let routes = {
                 '/r404': '/gone?X-Amz-Signature=RDR-Jj3344',
                 '/rok': '/ok?sig=RDR-Kk5566',
+                '/rmark': '/ok?sig=r7?w9', //值內含「?」, 各段皆短而不單獨遮蔽: 須以整值遮蔽
                 '/rdead': `http://127.0.0.1:${portDead}/x?sig=RDR-Ll7788`,
                 '/h0': '/h1?sig=HOP-Mm9900',
                 '/h1': '/h2?sig=HOP-Nn1122',
@@ -1657,11 +2012,228 @@ describe('api-WDwloadFile', function() {
                     r.err.response?.data?.resume?.()
                 }
 
-                let err = await failIn('final', `${base}/rok`, 'at [RDR-Kk5566]')
-                assert.strict.deepEqual(err.message, 'at [***]')
+                for (let [p, value] of [['/rok', 'RDR-Kk5566'], ['/rmark', 'r7?w9']]) {
+                    let err = await failIn('transfer', `${base}${p}`, `at [${value}]`)
+                    assert.strict.deepEqual(err.message, 'at [***]', p)
+                }
             }
             finally {
                 await closeSrv(srv)
+            }
+        })
+
+        it('credentials the request takes from the axios configuration are masked: auth, baseURL (user info, token, query) and proxy.auth (object, text, token)', async function() {
+            let port = Number(new URL(server.origin).port)
+            let proxy = { host: '127.0.0.1', port }
+            let b64 = (v) => Buffer.from(v).toString('base64')
+            let url = server.urls.status(404)
+
+            //[說明, axios.defaults之鍵與值, url, 伺服端應收到之標頭, 不得出現之值]
+            let cases = [
+                ['auth', { auth: { username: 'usr', password: 'CAPW-a1b2:c3' } }, url, ['authorization', `Basic ${b64('usr:CAPW-a1b2:c3')}`], ['CAPW-a1b2:c3', b64('usr:CAPW-a1b2:c3')]],
+                ['auth, a token as the user name', { auth: { username: 'CTOK-d4e5f6' } }, url, ['authorization', `Basic ${b64('CTOK-d4e5f6:')}`], ['CTOK-d4e5f6', b64('CTOK-d4e5f6:')]],
+                ['auth, characters a URL would encode', { auth: { username: 'a:b', password: '密%4 @/#CAPW' } }, url, ['authorization', `Basic ${b64('a:b:密%4 @/#CAPW')}`], ['密%4 @/#CAPW', b64('a:b:密%4 @/#CAPW')]],
+                ['auth, only a password', { auth: { username: '', password: 'CAPO-e7f8g9' } }, url, ['authorization', `Basic ${b64(':CAPO-e7f8g9')}`], ['CAPO-e7f8g9', b64(':CAPO-e7f8g9')]],
+                ['auth, a number', { auth: { username: 'usr', password: 24681357 } }, url, ['authorization', `Basic ${b64('usr:24681357')}`], [b64('usr:24681357')]],
+                ['baseURL, user info', { baseURL: server.origin.replace('://', '://usr:CBPW-g7h8i9@') }, '/status/404', ['authorization', `Basic ${b64('usr:CBPW-g7h8i9')}`], ['CBPW-g7h8i9', b64('usr:CBPW-g7h8i9')]],
+                ['baseURL, a token', { baseURL: server.origin.replace('://', '://CBTK-j1k2l3@') }, '/status/404', ['authorization', `Basic ${b64('CBTK-j1k2l3:')}`], ['CBTK-j1k2l3', b64('CBTK-j1k2l3:')]],
+                ['baseURL, a query', { baseURL: `${server.origin}/x?k=CBQY-m4n5o6` }, '/a', null, ['CBQY-m4n5o6']],
+                ['proxy.auth', { proxy: { ...proxy, auth: { username: 'usr', password: 'CPPW-p7q8r9' } } }, url, ['proxy-authorization', `Basic ${b64('usr:CPPW-p7q8r9')}`], ['CPPW-p7q8r9', b64('usr:CPPW-p7q8r9')]],
+                ['proxy.auth, a token', { proxy: { ...proxy, auth: { username: 'CPTK-s1t2u3', password: '' } } }, url, ['proxy-authorization', `Basic ${b64('CPTK-s1t2u3:')}`], ['CPTK-s1t2u3', b64('CPTK-s1t2u3:')]],
+                ['proxy.auth, text', { proxy: { ...proxy, auth: 'usr:CPTX-v4w5:x6' } }, url, ['proxy-authorization', `Basic ${b64('usr:CPTX-v4w5:x6')}`], ['CPTX-v4w5:x6', b64('usr:CPTX-v4w5:x6')]],
+                ['proxy.auth, text without ":"', { proxy: { ...proxy, auth: 'CPTN-y7z8a9' } }, url, ['proxy-authorization', `Basic ${b64('CPTN-y7z8a9')}`], ['CPTN-y7z8a9']],
+                ['proxy.username', { proxy: { ...proxy, username: 'CPUN-b1c2d3' } }, url, ['proxy-authorization', `Basic ${b64('CPUN-b1c2d3:')}`], ['CPUN-b1c2d3']],
+            ]
+            for (let [title, set, u, sent, secrets] of cases) {
+                let old = Object.keys(set).map((k) => [k, axios.defaults[k]])
+                Object.assign(axios.defaults, set)
+                try {
+                    for (let maxRedirects of [5, 0]) {
+                        server.requests.length = 0
+                        let at = `${title}, maxRedirects ${maxRedirects}`
+                        let r = await settle(WDwloadFile(u, path.join(fdOf('maskConfig'), 'abc.bin'), { maxRedirects }))
+                        assert.strict.deepEqual([r.ok, r.err.response?.status, server.requests.length], [false, 404, 1], at)
+                        if (sent !== null) {
+                            assert.strict.deepEqual(server.requests[0].headers[sent[0]], sent[1], at) //請求確實採用
+                        }
+                        assertNoSecret(r.err, secrets, at)
+                        r.err.response.data.resume()
+                    }
+
+                    //錯誤值不帶設定(攔截器拋錯)者, 其訊息內之同字亦遮
+                    let id = axios.interceptors.request.use(() => {
+                        throw new Error(secrets.map((v) => `[${v}]`).join(' '))
+                    })
+                    let r = null
+                    try {
+                        r = await settle(WDwloadFile(u, path.join(fdOf('maskConfig'), 'abc.bin')))
+                    }
+                    finally {
+                        axios.interceptors.request.eject(id)
+                    }
+                    assert.strict.deepEqual(r.err.message, secrets.map(() => '[***]').join(' '), title)
+                }
+                finally {
+                    for (let [k, v] of old) {
+                        axios.defaults[k] = v
+                    }
+                }
+            }
+        })
+
+        it('user info that an interceptor puts in the url, and default headers when the error carries no configuration, are masked', async function() {
+            let id = axios.interceptors.request.use((config) => {
+                config.url = config.url.replace('://', '://ITKN-e4f5g6@')
+                return config
+            })
+            try {
+                let basic = Buffer.from('ITKN-e4f5g6:').toString('base64')
+                let err = await failIn('transfer', server.urls.mp4, `token [ITKN-e4f5g6] basic [${basic}]`)
+                assert.strict.deepEqual(server.requests.map((v) => v.headers.authorization), [`Basic ${basic}`])
+                assert.strict.deepEqual(err.message, 'token [***] basic [***]')
+            }
+            finally {
+                axios.interceptors.request.eject(id)
+            }
+
+            axios.defaults.headers.common['X-Api-Key'] = 'DHCM-h7i8j9'
+            axios.defaults.headers.get['X-Auth-Token'] = 'DHGT-k1l2m3'
+            let id2 = axios.interceptors.request.use(() => {
+                throw new Error('blocked [DHCM-h7i8j9] [DHGT-k1l2m3]')
+            })
+            try {
+                let r = await settle(WDwloadFile(server.urls.mp4, path.join(fdOf('maskDefHeaders'), 'abc.bin')))
+                assert.strict.deepEqual([r.ok, r.err.message], [false, 'blocked [***] [***]'])
+            }
+            finally {
+                axios.interceptors.request.eject(id2)
+                delete axios.defaults.headers.common['X-Api-Key']
+                delete axios.defaults.headers.get['X-Auth-Token']
+            }
+        })
+
+        it('credentials that an interceptor adds to the request (a header, auth, user info in the url) are masked in a status error', async function() {
+            let url = server.urls.status(404)
+            let basic = Buffer.from('IAUT-n4o5p6:').toString('base64')
+
+            //[說明, 攔截器所加者, 伺服端應收到之標頭, 不得出現之值]
+            let cases = [
+                ['a header', (config) => config.headers.set('X-Session-Id', 'IHDR-k1l2m3'), ['x-session-id', 'IHDR-k1l2m3'], ['IHDR-k1l2m3']],
+                ['auth', (config) => {
+                    config.auth = { username: 'IAUT-n4o5p6', password: '' }
+                }, ['authorization', `Basic ${basic}`], ['IAUT-n4o5p6', basic]],
+                ['user info in the url', (config) => {
+                    config.url = config.url.replace('://', '://IAUT-n4o5p6@')
+                }, ['authorization', `Basic ${basic}`], ['IAUT-n4o5p6', basic]],
+            ]
+            for (let [title, set, sent, secrets] of cases) {
+                server.requests.length = 0
+                let id = axios.interceptors.request.use((config) => {
+                    set(config)
+                    return config
+                })
+                let r = null
+                try {
+                    r = await settle(WDwloadFile(url, path.join(fdOf('maskAdded'), 'abc.bin')))
+                }
+                finally {
+                    axios.interceptors.request.eject(id)
+                }
+                assert.strict.deepEqual([r.ok, r.err.response?.status, server.requests.length], [false, 404, 1], title)
+                assert.strict.deepEqual(server.requests[0].headers[sent[0]], sent[1], title)
+                assertNoSecret(r.err, secrets, title)
+                r.err.response.data.resume()
+            }
+        })
+
+        it('when the credentials of the axios configuration cannot be derived, the rejection value is Error("***")', async function() {
+            axios.defaults.auth = { username: 'usr', password: 'LONE-\u{d800}-n4o5p6' } //孤立之代理碼元: 組不出網址形式
+            try {
+                let r = await settle(WDwloadFile(server.urls.status(404), path.join(fdOf('maskAuthFail'), 'abc.bin')))
+                assert.strict.deepEqual([r.ok, r.err.constructor, r.err.message], [false, Error, '***'])
+                assertNoSecret(r.err, ['n4o5p6'])
+            }
+            finally {
+                delete axios.defaults.auth
+            }
+        })
+
+        it('credential headers given as a number or a String object are masked, also inside Authorization and Cookie; one header that cannot be read does not leave the others unmasked', async function() {
+            let id = axios.interceptors.request.use(() => {
+                throw new Error('num [987654321] str [WSTR-q7r8s9] auth [WAUT-t1u2v3] cookie [WCKA-w4x5y6] list [WLST-z7a8b9]')
+            })
+            let want = 'num [***] str [***] auth [***] cookie [***] list [***]'
+            let mk = () => ({
+                'X-Api-Key': 987654321,
+                'X-Auth-Token': new String('WSTR-q7r8s9'), //eslint-disable-line no-new-wrappers
+                'Authorization': new String('Custom WAUT-t1u2v3'), //eslint-disable-line no-new-wrappers
+                'Cookie': new String('a=1; b="WCKA-w4x5y6"'), //eslint-disable-line no-new-wrappers
+                'X-Session-Id': ['x', 'WLST-z7a8b9'],
+            })
+            try {
+                let r = await settle(WDwloadFile(server.urls.mp4, path.join(fdOf('maskWrap'), 'abc.bin'), { headers: mk() }))
+                assert.strict.deepEqual([r.ok, r.err.message], [false, want])
+            }
+            finally {
+                axios.interceptors.request.eject(id)
+            }
+
+            //axios讀過一次之後才讀取失敗之標頭(以替身之axios.get代表已讀過), 列於最前
+            let get = axios.get
+            axios.get = async () => {
+                throw new Error('num [987654321] str [WSTR-q7r8s9] auth [WAUT-t1u2v3] cookie [WCKA-w4x5y6] list [WLST-z7a8b9]')
+            }
+            try {
+                let headers = Object.defineProperties({}, {
+                    'X-Secret': {
+                        enumerable: true,
+                        get: () => {
+                            throw new Error('unreadable')
+                        },
+                    },
+                    ...Object.getOwnPropertyDescriptors(mk()),
+                })
+                let r = await settle(WDwloadFile(server.urls.mp4, path.join(fdOf('maskWrap'), 'abc.bin'), { headers }))
+                assert.strict.deepEqual([r.ok, r.err.message], [false, want])
+            }
+            finally {
+                axios.get = get
+            }
+        })
+
+        it('user info of a url without a scheme that starts with spaces is masked as written, tab included', async function() {
+            let id = axios.interceptors.request.use(() => {
+                throw new Error('written [LSPW\t1a2b3c] sent [LSPW1a2b3c]')
+            })
+            try {
+                for (let head of ['  ', ' \n\u0001 ']) {
+                    let r = await settle(WDwloadFile(`${head}//usr:LSPW\t1a2b3c@localhost:80a/a.bin`, path.join(fdOf('maskLead'), 'abc.bin')))
+                    assert.strict.deepEqual([r.ok, r.err.message], [false, 'written [***] sent [***]'])
+                }
+            }
+            finally {
+                axios.interceptors.request.eject(id)
+            }
+        })
+
+        it('values after every "?" of the url are masked, in the query and in the fragment, also when encoded', async function() {
+            //[說明, 網址之查詢段與片段, 不得出現之值, 仍留之字樣]
+            let cases = [
+                ['a query, and a "?" in the fragment', '?a=QRYA-1a2b#frag?z=FRGZ-3c4d&y=FRGY-5e6f', ['QRYA-1a2b', 'FRGZ-3c4d', 'FRGY-5e6f']],
+                ['two "?" in the fragment', '#x?a=FRGA-7g8h?b=FRGB-9i0j', ['FRGA-7g8h', 'FRGB-9i0j']],
+                ['two "?" in the query', '?a=QRYB-1k2l?b=QRYC-3m4n', ['QRYB-1k2l', 'QRYC-3m4n']],
+                ['a value that contains "?" itself, each part too short to be masked alone', '?sig=q7?z9', ['q7?z9']],
+                ['encoded, in the fragment', '?a=1#x?k=FRGE%2F5o6p', ['FRGE%2F5o6p', 'FRGE/5o6p']],
+                ['two fragments', '#p?a=FRGC-7q8r#q?b=FRGD-9s0t', ['FRGC-7q8r', 'FRGD-9s0t']],
+            ]
+            for (let [title, tail, secrets] of cases) {
+                let r = await settle(WDwloadFile(`${server.urls.status(404)}${tail}`, path.join(fdOf('queryFrag'), 'abc.bin')))
+                assert.strict.deepEqual([r.ok, r.err.response.status], [false, 404], title)
+                assertNoSecret(r.err, secrets, title)
+                r.err.response.data.resume()
+
+                let err = await failIn('transfer', `${server.urls.mp4}${tail}`, `${secrets.map((v) => `[${v}]`).join(' ')} [frag]`)
+                assert.strict.deepEqual(err.message, `${secrets.map(() => '[***]').join(' ')} [frag]`, title)
             }
         })
 
@@ -1738,20 +2310,25 @@ describe('api-WDwloadFile', function() {
             })
             let r = null
             let r2 = null
+            let logs = []
             globalThis.URL = URLFail
             try {
                 r = await settle(WDwloadFile(`${server.urls.status(404)}?sig=${SEC.query}`, path.join(fdOf('secretsFail'), 'abc.bin'), { headers: headers() }))
 
                 //錯誤值之回應讀取即拋錯者亦同
-                r2 = await settle(WDwloadFile(server.urls.mp4, path.join(fdOf('secretsFail'), 'abc.bin'), {
-                    funProg: () => {
-                        throw Object.defineProperty(new Error(`Bearer ${SEC.bearer}`), 'response', {
-                            get: () => {
-                                throw new Error(`Bearer ${SEC.bearer}`)
-                            },
-                        })
+                r2 = await failWrite(server.urls.mp4, path.join(fdOf('secretsFail'), 'abc.bin'), Object.defineProperty(new Error(`Bearer ${SEC.bearer}`), 'response', {
+                    get: () => {
+                        throw new Error(`Bearer ${SEC.bearer}`)
                     },
                 }))
+
+                //funProg之錯誤印出時亦同: 只有固定字樣
+                await dl(server.urls.mp4, path.join(fdOf('secretsFail'), 'abc.bin'), {
+                    funLog: (...args) => logs.push(args),
+                    funProg: () => {
+                        throw new Error(`Bearer ${SEC.bearer}`)
+                    },
+                })
             }
             finally {
                 globalThis.URL = URLReal
@@ -1762,6 +2339,7 @@ describe('api-WDwloadFile', function() {
                 assertNoSecret(v.err, [...SENT, SEC.pass])
             }
             assert.ok(data !== null && data.destroyed === true, 'the response body should be released')
+            assert.strict.deepEqual(logs.map((v) => v[2]), ['(unprintable)'])
         })
 
         it('response headers given by a custom adapter as a WHATWG Headers object reach the masking as AxiosHeaders: every Set-Cookie is masked', async function() {
@@ -1854,6 +2432,69 @@ describe('api-WDwloadFile', function() {
     })
 
 
+    describe('progress is throttled (規則帳本R4)', function() {
+
+        it('reports come at once, then one per 1000 ms with the latest counts, and nothing follows the final report', async function() {
+
+            //until, 以真實時鐘設上限之輪詢(setTimeout與Date已換為假時鐘)
+            let until = async (cond, what) => {
+                let t0 = performance.now()
+                while (!cond()) {
+                    assert.ok(performance.now() - t0 < 10000, `timeout waiting for: ${what}`)
+                    await new Promise((resolve) => setImmediate(resolve))
+                }
+            }
+
+            let res = null
+            let srv = http.createServer((_req, r) => {
+                res = r
+                res.writeHead(200, { 'Content-Length': 8 })
+                res.write('ab')
+            })
+            let port = await listenPort(srv)
+            let fp = path.join(fdOf('throttle'), 'abc.bin')
+            let calls = []
+            let funProg = (...args) => {
+                calls.push(args)
+            }
+
+            //saved, 暫存檔已寫入之位元組數: 已寫入者必已計數並交給節流
+            let saved = () => names(fp).reduce((n, name) => n + fs.statSync(path.join(path.dirname(fp), name)).size, 0)
+
+            mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+            try {
+                let pm = settle(WDwloadFile(`http://127.0.0.1:${port}/a.bin`, fp, { funProg }))
+                await until(() => calls.length >= 1, 'the first report')
+                assert.strict.deepEqual(calls, [[24.75, 2, 8]])
+
+                //1000毫秒內之後續各塊不立即回報, 滿1000毫秒才以最新之計數回報1次
+                res.write('c')
+                await until(() => saved() === 3, 'the 2nd piece')
+                res.write('d')
+                await until(() => saved() === 4, 'the 3rd piece')
+                mock.timers.tick(999)
+                assert.strict.deepEqual(calls.length, 1)
+                mock.timers.tick(1)
+                assert.strict.deepEqual(calls.slice(1), [[49.5, 4, 8]])
+
+                //最後一塊之回報仍在等候時下載完成: 只回報完成, 其後不再有回報
+                mock.timers.tick(1000)
+                res.write('ef')
+                await until(() => calls.length >= 3, 'the report of the 4th piece')
+                res.end('gh')
+                assert.strict.deepEqual(await pm, { ok: true, value: 'ok' })
+                mock.timers.tick(5000)
+                assert.strict.deepEqual(calls.slice(2), [[74.25, 6, 8], [100, 8, 8]])
+            }
+            finally {
+                mock.timers.reset()
+                await closeSrv(srv)
+            }
+        })
+
+    })
+
+
     describe('no progress report after a failure (§2)', function() {
 
         it('the throttled trailing call is cancelled when the download fails', async function() {
@@ -1874,6 +2515,215 @@ describe('api-WDwloadFile', function() {
             //否定斷言: 觀察窗大於throttle之1秒, 其間不得再有回報
             await new Promise((resolve) => setTimeout(resolve, 1200))
             assert.strict.deepEqual(calls.length, n, `funProg was called ${calls.length - n} more time(s) after the failure`)
+        })
+
+    })
+
+
+    describe('opt.signal cancels the download (規則帳本R5)', function() {
+
+        //listeners, signal上尚未移除之中止監聽數
+        let listeners = (signal) => getEventListeners(signal, 'abort').length
+
+        //within, 等Promise落定至多3秒(未取消者不懸置到測試逾時)
+        let within = (pm, late) => {
+            let t = null
+            return Promise.race([pm, new Promise((resolve) => {
+                t = setTimeout(() => resolve(late), 3000)
+            })]).finally(() => clearTimeout(t))
+        }
+
+        //eachAdapter, 兩種adapter各跑一次
+        async function eachAdapter(fun) {
+            for (let adapter of ['http', 'fetch']) {
+                let old = axios.defaults.adapter
+                axios.defaults.adapter = adapter
+                try {
+                    await fun(adapter)
+                }
+                finally {
+                    axios.defaults.adapter = old
+                }
+            }
+        }
+
+        it('aborted before the call: rejects with signal.reason, no request, no folder', async function() {
+            let ac = new AbortController()
+            let reason = new Error('no longer needed')
+            ac.abort(reason)
+            let fd = fdOf('signalBefore')
+            let r = await settle(WDwloadFile(server.urls.bytes(1), path.join(fd, 'sub', 'abc.bin'), { signal: ac.signal }))
+            assert.ok(r.ok === false && r.err === reason, 'the reason itself')
+            assert.strict.deepEqual(server.requests.length, 0)
+            assert.strict.deepEqual(fs.existsSync(fd), false)
+        })
+
+        it('aborted while waiting for the response: rejects with signal.reason, the connection is released, nothing is written', async function() {
+            await eachAdapter(async (adapter) => {
+                let closed = null
+                let got = null
+                let pmGot = new Promise((resolve) => {
+                    got = resolve
+                })
+                let pmClosed = new Promise((resolve) => {
+                    closed = resolve
+                })
+                let srv = http.createServer((req) => {
+                    req.socket.once('close', () => closed(true))
+                    got()
+                })
+                let port = await listenPort(srv)
+                try {
+                    let fp = mkOld(`signalWait-${adapter}`)
+                    let ac = new AbortController()
+                    let pm = settle(WDwloadFile(`http://127.0.0.1:${port}/a.bin`, fp, { signal: ac.signal }))
+                    await pmGot
+                    ac.abort()
+                    let r = await within(pm, { ok: null })
+                    assert.ok(r.ok === false && r.err === ac.signal.reason && r.err.name === 'AbortError', `${adapter}: ${r.err?.name}`)
+                    assert.strict.deepEqual(await within(pmClosed, false), true, `${adapter}: the connection should be closed`)
+                    assertOld(fp)
+                    assert.strict.deepEqual(names(fp), ['abc.bin'])
+                    assert.strict.deepEqual(listeners(ac.signal), 0, `${adapter}: no listener is left on the signal`)
+                }
+                finally {
+                    await closeSrv(srv)
+                }
+            })
+        })
+
+        it('aborted while downloading: rejects with signal.reason, the existing file stays, no temp file, no later report, the connection is released', async function() {
+            await eachAdapter(async (adapter) => {
+                let fp = mkOld(`signalMid-${adapter}`)
+                let gate = server.armGate()
+                let ac = new AbortController()
+                let calls = []
+                let pm = settle(WDwloadFile(server.urls.gate, fp, { signal: ac.signal, funProg: (...args) => calls.push(args) }))
+                try {
+                    await atGate(gate, pm)
+                    await whilePending(pm, () => calls.length > 0 && names(fp).length === 2, 'the first report and the temporary file')
+                    ac.abort('stop')
+                    let r = await within(pm, { ok: null })
+                    assert.strict.deepEqual(r, { ok: false, err: 'stop' }, adapter)
+                    assert.strict.deepEqual(await within(gate.closed.then(() => true), false), true, `${adapter}: the connection should be closed`)
+                }
+                finally {
+                    gate.release()
+                }
+                assertOld(fp)
+                assert.strict.deepEqual(names(fp), ['abc.bin'])
+                assert.strict.deepEqual(listeners(ac.signal), 0, `${adapter}: no listener is left on the signal`)
+
+                //否定斷言: 觀察窗大於節流之1秒, 其間不得再有回報
+                let n = calls.length
+                await new Promise((resolve) => setTimeout(resolve, 1200))
+                assert.strict.deepEqual(calls.length, n, `${adapter}: funProg was called after the cancellation`)
+            })
+        })
+
+        it('aborted from funProg: cancelled as long as fp has not been replaced, even when all bytes have arrived; without effect in the final report', async function() {
+            await eachAdapter(async (adapter) => {
+
+                //只有1塊之小檔: 第1次回報時全部位元組皆已收到
+                let fp = mkOld(`signalFun-${adapter}`)
+                let ac = new AbortController()
+                let calls = []
+                let funProg = (...args) => {
+                    calls.push(args)
+                    ac.abort('enough')
+                }
+                let r = await settle(WDwloadFile(server.urls.bytes(1), fp, { signal: ac.signal, funProg }))
+                assert.strict.deepEqual(r, { ok: false, err: 'enough' }, adapter)
+                assert.strict.deepEqual(calls.length, 1, 'no final report')
+                assertOld(fp)
+                assert.strict.deepEqual(names(fp), ['abc.bin'])
+
+                //最後一次回報時fp已被取代
+                let ac2 = new AbortController()
+                let fp2 = mkOld(`signalEnd-${adapter}`)
+                let r2 = await settle(WDwloadFile(server.urls.mp4, fp2, {
+                    signal: ac2.signal,
+                    funProg: (prog) => {
+                        if (prog === 100) {
+                            ac2.abort('too late')
+                        }
+                    },
+                }))
+                assert.strict.deepEqual(r2, { ok: true, value: 'ok' }, adapter)
+                assert.strict.deepEqual(sha256(fs.readFileSync(fp2)), SAMPLE.sha256)
+            })
+        })
+
+        it('an axios adapter that does not look at the signal: the download is cancelled all the same', async function() {
+            let body = new Readable({ read() {} })
+            body.push('first piece')
+            let fp = mkOld('signalAdapter')
+            let ac = new AbortController()
+            let calls = []
+            let old = axios.defaults.adapter
+            axios.defaults.adapter = async (config) => ({ data: body, status: 200, statusText: 'OK', headers: {}, config, request: {} })
+            try {
+                let pm = settle(WDwloadFile('http://127.0.0.1:1/a.bin', fp, { signal: ac.signal, funProg: (...args) => calls.push(args) }))
+                await whilePending(pm, () => calls.length > 0, 'the first report')
+                ac.abort('stop')
+                assert.strict.deepEqual(await within(pm, { ok: null }), { ok: false, err: 'stop' })
+            }
+            finally {
+                axios.defaults.adapter = old
+                body.destroy()
+            }
+            assert.ok(body.destroyed)
+            assertOld(fp)
+            assert.strict.deepEqual(names(fp), ['abc.bin'])
+            assert.strict.deepEqual(listeners(ac.signal), 0)
+        })
+
+        it('a signal shared by several downloads: one abort cancels those still running, a finished one keeps its file, no listener is left', async function() {
+            let ac = new AbortController()
+            let fpDone = path.join(fdOf('signalShared'), 'done.bin')
+            assert.strict.deepEqual(await dl(server.urls.mp4, fpDone, { signal: ac.signal }), 'ok')
+            assert.strict.deepEqual(listeners(ac.signal), 0, 'no listener is left after a success')
+
+            let r0 = await settle(WDwloadFile(server.urls.cut, mkOld('signalCut'), { signal: ac.signal }))
+            assert.ok(r0.ok === false && r0.err !== undefined && !ac.signal.aborted, 'a failure for another reason keeps its own error')
+            assert.strict.deepEqual(r0.err.code, 'ECONNRESET')
+            assert.strict.deepEqual(listeners(ac.signal), 0, 'no listener is left after a failure')
+
+            let gate = server.armGate()
+            let fpRun = mkOld('signalRun')
+            let pm = settle(WDwloadFile(server.urls.gate, fpRun, { signal: ac.signal }))
+            try {
+                await atGate(gate, pm)
+                ac.abort('all')
+                assert.strict.deepEqual(await within(pm, { ok: null }), { ok: false, err: 'all' })
+            }
+            finally {
+                gate.release()
+            }
+            assertOld(fpRun)
+            assert.strict.deepEqual(sha256(fs.readFileSync(fpDone)), SAMPLE.sha256)
+        })
+
+        it('a value that is not an AbortSignal is rejected before any request; undefined and null are not given', async function() {
+            let bads = [new AbortController(), {}, { aborted: false, addEventListener() {} }, 'x', 5, true, false, 0, '', [], () => {}]
+            for (let v of bads) {
+                let fd = fdOf('signalBad')
+                let r = await settle(WDwloadFile(server.urls.bytes(1), path.join(fd, 'abc.bin'), { signal: v }))
+                assert.strict.deepEqual(r, { ok: false, err: 'invalid opt.signal: must be an AbortSignal' }, util.inspect(v))
+                assert.strict.deepEqual(fs.existsSync(fd), false)
+            }
+            let opt = Object.defineProperty({}, 'signal', {
+                enumerable: true,
+                get: () => {
+                    throw new Error('getter throws')
+                },
+            })
+            let r = await settle(WDwloadFile(server.urls.bytes(1), path.join(fdOf('signalBad'), 'abc.bin'), opt))
+            assert.strict.deepEqual(r, { ok: false, err: 'invalid opt.signal: must be an AbortSignal' })
+            assert.strict.deepEqual(server.requests.length, 0)
+            for (let v of [undefined, null]) {
+                assert.strict.deepEqual(await dl(server.urls.bytes(1), path.join(fdOf('signalNone'), 'abc.bin'), { signal: v }), 'ok')
+            }
         })
 
     })
@@ -2019,6 +2869,38 @@ describe('api-WDwloadFile', function() {
             //原型為null之物件亦為一般物件, 照常讀取其自有鍵
             let cfg2 = await capture(Object.assign(Object.create(null), { maxRedirects: 3 }))
             assert.strict.deepEqual(cfg2.maxRedirects, 3)
+        })
+
+        it('each key of opt is read once, before the request, and debug and funLog are read after all the others', async function() {
+            for (let debug of [true, undefined]) {
+                let reads = []
+                let vs = {
+                    funLog: () => {},
+                    debug,
+                    signal: new AbortController().signal,
+                    headers: {},
+                    maxRedirects: 5,
+                    timeout: 1000,
+                    funProg: () => {
+                        throw new Error('progress failed')
+                    },
+                }
+                let opt = {}
+                for (let [k, v] of Object.entries(vs)) {
+                    Object.defineProperty(opt, k, {
+                        enumerable: true,
+                        get: () => {
+                            reads.push(k)
+                            return v
+                        },
+                    })
+                }
+                let pm = dl(server.urls.bytes(1), path.join(fdOf('optOrder'), 'abc.bin'), opt)
+                let atCall = [...reads]
+                await pm
+                assert.strict.deepEqual(reads, ['funProg', 'timeout', 'maxRedirects', 'headers', 'signal', 'debug', 'funLog'], `debug=${debug}`)
+                assert.strict.deepEqual(atCall, reads, 'all are read when the function is called')
+            }
         })
 
         it('opt.debug warns about an unexpected value and an unknown key (once per process), without leaking the value', async function() {
