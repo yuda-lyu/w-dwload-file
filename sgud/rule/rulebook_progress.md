@@ -32,7 +32,7 @@
 | `Grep "process\.cwd\|getPathParent" src` | 1:`absPathOf` | `getPathParent` 應 0 |
 | `Grep "Promise\.reject\(\|throw " src` | 固定詞彙 8(`url` 2、`fp` 4、建夾 1、檔案步驟 1)、外來錯誤 2(`axios.get`、`pipeline`) | 外來錯誤皆經 `maskErr` |
 | `Grep "secretsOf\(" src` | 定義 1、使用 2(`maskErr`、`funProg` 失敗之輸出) | 不得另列秘密來源 |
-| `Grep "releaseBody\(" src` | 定義 1、使用 2(下載失敗、推不出帳密) | |
+| `Grep "releaseBody\(" src` | 定義 1、使用 3(請求階段失敗而已中止、下載失敗、推不出帳密) | |
 | `Grep "content-length\|isenum\|cdbl" src` | `content-length` 1 處;`isenum`、`cdbl` 應 0 | |
 | `Grep "createWriteStream\|writeFile\|renameSync" src` | 1:暫存檔 | |
 

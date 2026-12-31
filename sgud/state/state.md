@@ -11,7 +11,7 @@
 | 檔 | 內容 |
 |---|---|
 | `test/WDwloadFile.test.mjs`(僅 Windows 執行,既有閘門) | R1:`download`(樣本由本機服務供應、axios 對外請求一律經不通代理;斷言大小 140769、回傳 `'ok'`、sha256 同樣本、本機服務只收到 1 次 `GET /video/aigen.mp4`)、`download funProg`(末次回報 `(100, 140769, 140769)`;100% 前至少 1 次回報、進度值＝已下載量/總量×99、已下載量遞增、次數不超過耗時整秒數＋2) |
-| `test/api-WDwloadFile.test.mjs`(115 案,其中 1 案於無權限建立符號連結之環境 pending) | R2~R5:無長度、壓縮與無效 `content-length` 之進度(5)、傳輸失敗不動既有檔且無暫存檔殘留與取代行為(12)、`funProg` 不影響下載(7:拋出各種值與被拒之 Promise、最後一次、節流尾端、輸出一次且遮蔽、`funLog` 自身失敗、引數)、`fp` 於呼叫當下定位與依平台取上層資料夾(5:傳輸中改變工作目錄、工作目錄已不存在、POSIX 與正斜線 UNC〔替身〕、唯讀檔)、`fp` 請求前先驗與資料夾建立(20)、上層為連結(3,junction)、暫存檔同資料夾／唯一／`.tmp`(3)、拒絕值不含憑證(39:請求標頭、網址帳密與全部查詢參數值之各種寫法與各來源、axios 設定、轉址各站、攔截器改寫、`Set-Cookie`、推不出時回 `Error('***')`、身分不變、錯誤本文仍可讀;其中數案以 fetch adapter 執行)、轉址與狀態碼(4)、節流間隔與完成後不再回報(1,假時鐘)、失敗後無進度回報(1,含 1.2 秒否定觀察窗)、以 `opt.signal` 取消(7:呼叫前、回應前、傳輸中〔http 與 fetch adapter 各一〕、於 `funProg` 內、adapter 不理會 signal、多個下載共用、無效值)、`opt` 讀取(8,含讀取次序) |
+| `test/api-WDwloadFile.test.mjs`(119 案,其中 1 案於無權限建立符號連結之環境 pending) | R2~R5:無長度、壓縮與無效 `content-length` 之進度(5)、傳輸失敗不動既有檔且無暫存檔殘留與取代行為(12)、`funProg` 不影響下載(7:拋出各種值與被拒之 Promise、最後一次、節流尾端、輸出一次且遮蔽、`funLog` 自身失敗、引數)、`fp` 於呼叫當下定位與依平台取上層資料夾(5:傳輸中改變工作目錄、工作目錄已不存在、POSIX 與正斜線 UNC〔替身〕、唯讀檔)、`fp` 請求前先驗與資料夾建立(20)、上層為連結(3,junction)、暫存檔同資料夾／唯一／`.tmp`(3)、拒絕值不含憑證(39:請求標頭、網址帳密與全部查詢參數值之各種寫法與各來源、axios 設定、轉址各站、攔截器改寫、`Set-Cookie`、推不出時回 `Error('***')`、身分不變、錯誤本文仍可讀;其中數案以 fetch adapter 執行)、轉址與狀態碼(4)、節流間隔與完成後不再回報(1,假時鐘)、失敗後無進度回報(1,含 1.2 秒否定觀察窗)、以 `opt.signal` 取消(10:呼叫前、回應前、傳輸中〔http 與 fetch adapter 各一〕、於 `funProg` 內、adapter 不理會 signal、多個下載共用、404 而連線保持開啟、錯誤不帶可讀之回應、未給時 `axios.defaults.signal` 生效、無效值)、`opt` 讀取(9,含讀取次序與 `signal` 鍵) |
 | `test/api-sampleServer.test.mjs`(10 案) | R1:夾具逐位元同原檔(大小、sha256 釘住)、本機服務只綁 127.0.0.1／GET／HEAD／404／405／請求紀錄／關閉釋放埠／不寫死埠、`isolateExternal`(axios 之 http 與 https 對外請求被不通代理拒絕且本機直連、還原含原無值者);R2:缺陷重現路徑(`nolen`、`gzip`、`redirect`、`hop`、`status`、`bytes`)、中斷線路徑(`cut`)、閘門(`gate`、`armGate`〔`reached`、`release`、`closed`〕、`close()` 釋放);R3:`/cookie/<狀態碼>`(帶 `Set-Cookie`) |
 | `test/unit-testNetworkGuard.test.mjs`(5 案) | R1:靜態掃描——掃描範圍不為空(含 `api-WDwloadFile.test.mjs`)、測試與工具無 CDN 網域、無非本機網址、真跑 `WDwloadFile(` 之測試檔(`WDwloadFile.test.mjs`、`api-WDwloadFile.test.mjs`)皆接上本機服務與隔離、夾具存在、README〈測試之網路需求〉 |
 | `test/tools/sampleServer.mjs`、`test/tools/errText.mjs`、`test/fixtures/aigen.mp4` | R1、R2:共用夾具(本機樣本服務與缺陷重現路徑、`isolateExternal`、樣本之大小與雜湊常數)、`errText`(預期成功之下載於非預期 reject 時,只丟摘要文字,避免 `AxiosError` 之循環結構使 mocha JSON 報告消失)與樣本(138 KB,與 jsDelivr 上之檔逐位元相同) |
@@ -23,7 +23,7 @@
 - 遮蔽之限制(見規則帳本 R3〈已知限制〉):長度小於 4 之值不遮;查詢值為 `true`／`false`／`null` 者不遮;常見之查詢值會連同訊息中同字一併取代;`Cookie` 中長度 4 以上之各值一律視為憑證;帶密碼之網址單獨帳號名不遮;名稱不帶憑證字樣之自訂標頭僅靠預設樣式;不繼承 `http.Agent` 之自訂 agent 仍攤開(wsemi 之已知限制);`queryValues: 'all'` 之多遮(`;` 分段、片段內查詢、`url` 以外來源之 `@` 片段與 `user`／`password` 並列).
 - 整段路徑之長度不另檢查(超過系統上限而取不到狀態者由 `fsChkFileTarget` 拒收).
 - `url` 只驗非空字串(`isestr`)與「帶帳密段須有方案」,不驗其他網址格式(格式錯誤者由 axios 回報,錯誤經遮蔽).
-- 4xx、5xx、未跟隨之 3xx 之 reject 帶未消費之回應資料流(axios 行為,修前即然),不主動銷毀(呼叫端可能要讀錯誤本文).
+- 4xx、5xx、未跟隨之 3xx 之 reject 帶未消費之回應資料流(axios 行為,修前即然),不主動銷毀(呼叫端可能要讀錯誤本文);只有 `opt.signal` 已中止者因錯誤不交出而釋放.axios 採 fetch adapter 時,該釋放可能至伺服端再送資料或結束回應才關閉連線(規則 R5〈已知限制〉).
 - `funProg` 回傳非原生 Promise 之物件(只有 `then` 者),其拒絕不接住(wsemi `evEmit` 只認原生 Promise).
 - `fp` 被他程序以不共用刪除之方式開著(Windows)時,於傳輸結束才失敗(資料夾權限、磁碟空間亦不在請求前檢查);無純 Node 之測試法,以「`fp` 傳輸中變資料夾」案間接覆蓋同一失敗分支.
 - 失敗時暫存檔之刪除為盡力而為(被他程序占用而刪不掉時可能殘留).
@@ -33,6 +33,12 @@
 - `toolg/gDistRollup.mjs` 之 `external` 列 axios 之 Node 版與其相依所用之全部 Node 內建模組;新增匯入內建模組者須補列(未列者建置時有警告).
 
 ## 最近一次驗證
+
+- 2026-12-31(fe1940,外審發現之修正輪,規則 R5;`package.json` 為 1.0.95;改 `src/WDwloadFile.mjs`、主測試檔、README、規則帳本):
+  - 請求階段失敗而已中止者先釋放所帶之回應;未給 `opt.signal` 者不帶 `signal` 鍵給 axios.
+  - 全套 `npm test`(經測試鎖)**135 passing、1 pending、0 failing**.
+  - 修前紅:定稿前之新測試對改前程式 3 紅、115 綠、1 pending;逐點改回舊寫法(不釋放、釋放時不攔讀取拋錯、仍帶 `signal: null`)皆轉紅;請求階段之失敗一律釋放之寫法使錯誤本文之既有 2 案轉紅,故不採.
+  - 機械變異檢查(改動行) 9 項:首輪被殺 8、逾時 1(以 `--bail` 重跑轉被殺).未重建 `dist/`、未另跑打包產物.
 
 - 2026-12-29(發布前驗收,規則 R5;`package.json` 為 1.0.94 時):新增 `opt.signal` 與其 7 案,逐點改回 7 項(各處之 signal 傳遞、入口檢查、拒絕值、無效值)皆轉紅;打包改取 axios 之 Node 版.打包檔之驗證:以解析鉤子把主測試檔所匯入之 `src/WDwloadFile.mjs` 換成暫存夾新建之打包檔,86 綠 30 紅,30 紅皆因測試改動安裝版 axios 之設定而打包檔自帶一份;使打包檔與測試共用同一份 axios 後 116 passing、0 failing.
 

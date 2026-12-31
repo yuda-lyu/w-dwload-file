@@ -2702,6 +2702,165 @@ describe('api-WDwloadFile', function() {
             }
             assertOld(fpRun)
             assert.strict.deepEqual(sha256(fs.readFileSync(fpDone)), SAMPLE.sha256)
+            assert.strict.deepEqual(listeners(ac.signal), 0, 'no listener is left after the last abort')
+        })
+
+        it('a 404 whose connection stays open: aborted at that moment, rejects with signal.reason and the response and the connection are released; not aborted, the body is still readable', async function() {
+            await eachAdapter(async (adapter) => {
+                for (let abort of [true, false]) {
+                    let name = `${adapter}, ${abort ? 'aborted' : 'not aborted'}`
+
+                    //回404並送出前段後保持連線開啟
+                    let closed = null
+                    let pmClosed = new Promise((resolve) => {
+                        closed = resolve
+                    })
+                    let bClosed = false
+                    let resSrv = null
+                    let srv = http.createServer((req, res) => {
+                        resSrv = res
+                        req.socket.once('close', () => {
+                            bClosed = true
+                            closed(true)
+                        })
+                        res.writeHead(404, { 'Content-Type': 'text/plain' })
+                        res.write('not found')
+                    })
+                    let port = await listenPort(srv)
+
+                    //攔截器: 取得axios拒絕時所帶之回應本體, 並於此刻中止(axios已不再理會signal, 本函數尚未收到該拒絕)
+                    let ac = new AbortController()
+                    let reason = new Error('no longer needed')
+                    let data = null
+                    let id = axios.interceptors.response.use(null, (err) => {
+                        data = err.response.data
+                        if (abort) {
+                            ac.abort(reason)
+                        }
+                        return Promise.reject(err)
+                    })
+                    try {
+                        let fp = mkOld(`signal404-${adapter}-${abort}`)
+                        let r = await within(settle(WDwloadFile(`http://127.0.0.1:${port}/a.bin`, fp, { signal: ac.signal })), { ok: null })
+                        assert.strict.deepEqual(r.ok, false, name)
+                        if (abort) {
+                            assert.ok(r.err === reason, `${name}: the reason itself`)
+                            if (adapter === 'http') {
+                                assert.strict.deepEqual(data.destroyed, true, `${name}: the response should be destroyed`)
+                            }
+                            else {
+                                let v = await within(data.getReader().read(), { done: null })
+                                assert.strict.deepEqual(v.done, true, `${name}: the response should be cancelled`)
+                            }
+                        }
+                        else {
+                            assert.strict.deepEqual([r.err.response.status, bClosed], [404, false], name)
+                            let body = r.err.response.data
+                            if (adapter === 'http') {
+                                let chunk = await within(new Promise((resolve) => body.once('data', resolve)), '')
+                                assert.strict.deepEqual(String(chunk), 'not found', name)
+                                body.destroy()
+                            }
+                            else {
+                                let reader = body.getReader()
+                                let v = await within(reader.read(), { value: '' })
+                                assert.strict.deepEqual(Buffer.from(v.value).toString(), 'not found', name)
+                                reader.cancel().catch(() => {})
+                            }
+                        }
+
+                        //fetch adapter另包一層串流: 正等待下一塊時取消者, 至伺服端再送資料才關閉連線(axios之trackStream)
+                        if (adapter === 'fetch') {
+                            resSrv.write('more')
+                        }
+                        assert.strict.deepEqual(await within(pmClosed, false), true, `${name}: the connection should be closed`)
+                        assert.strict.deepEqual(listeners(ac.signal), 0, `${name}: no listener is left on the signal`)
+                        assertOld(fp)
+                        assert.strict.deepEqual(names(fp), ['abc.bin'], name)
+                    }
+                    finally {
+                        axios.interceptors.response.eject(id)
+                        await closeSrv(srv)
+                    }
+                }
+            })
+        })
+
+        it('a rejection without a response, or whose response cannot be read, while aborted: still rejects with signal.reason', async function() {
+            let bad = Object.defineProperty(new Error('x'), 'response', {
+                get: () => {
+                    throw new Error('getter throws')
+                },
+            })
+            for (let v of [undefined, null, 'x', new Error('x'), { response: null }, bad]) {
+                let ac = new AbortController()
+                let reason = new Error('no longer needed')
+                let old = axios.defaults.adapter
+                axios.defaults.adapter = async () => {
+                    throw new Error('no connection')
+                }
+
+                //由攔截器中止並拋出: 於adapter內中止者, axios改以自己之取消錯誤拒絕, 走不到此處
+                let n = 0
+                let id = axios.interceptors.response.use(null, () => {
+                    n++
+                    ac.abort(reason)
+                    throw v
+                })
+                try {
+                    let fp = mkOld('signalNoRes')
+                    let r = await settle(WDwloadFile('http://127.0.0.1:1/a.bin', fp, { signal: ac.signal }))
+                    assert.ok(r.ok === false && r.err === reason, 'the reason itself')
+                    assert.strict.deepEqual(n, 1)
+                    assertOld(fp)
+                }
+                finally {
+                    axios.interceptors.response.eject(id)
+                    axios.defaults.adapter = old
+                }
+            }
+        })
+
+        it('without opt.signal the signal of axios.defaults applies; with opt.signal it does not', async function() {
+            await eachAdapter(async (adapter) => {
+                let ac = new AbortController()
+                axios.defaults.signal = ac.signal
+                try {
+                    for (let opt of [undefined, {}, { signal: undefined }, { signal: null }]) {
+                        assert.strict.deepEqual(await dl(server.urls.mp4, path.join(fdOf('signalDef'), 'abc.bin'), opt), 'ok', adapter)
+                    }
+
+                    //下載期間中止
+                    let fp = mkOld(`signalDefMid-${adapter}`)
+                    let gate = server.armGate()
+                    let pm = settle(WDwloadFile(server.urls.gate, fp))
+                    try {
+                        await atGate(gate, pm)
+                        ac.abort()
+                        let r = await within(pm, { ok: null })
+                        assert.strict.deepEqual(r.ok, false, `${adapter}: the download should be cancelled`)
+                        assert.strict.deepEqual(await within(gate.closed.then(() => true), false), true, `${adapter}: the connection should be closed`)
+                    }
+                    finally {
+                        gate.release()
+                    }
+                    assertOld(fp)
+                    assert.strict.deepEqual(names(fp), ['abc.bin'])
+
+                    //已中止: 不發出請求
+                    server.requests.length = 0
+                    let r2 = await settle(WDwloadFile(server.urls.bytes(1), fp))
+                    assert.strict.deepEqual([r2.ok, axios.isCancel(r2.err) || r2.err?.code === 'ERR_CANCELED', server.requests.length], [false, true, 0], adapter)
+                    assertOld(fp)
+
+                    //給opt.signal者以其為準
+                    let ac2 = new AbortController()
+                    assert.strict.deepEqual(await dl(server.urls.bytes(1), path.join(fdOf('signalOwn'), 'abc.bin'), { signal: ac2.signal }), 'ok', adapter)
+                }
+                finally {
+                    delete axios.defaults.signal
+                }
+            })
         })
 
         it('a value that is not an AbortSignal is rejected before any request; undefined and null are not given', async function() {
@@ -2758,6 +2917,14 @@ describe('api-WDwloadFile', function() {
             assert.strict.deepEqual(cfg.headers, {})
             assert.strict.deepEqual(cfg.responseType, 'stream')
             assert.strict.deepEqual([199, 200, 299, 300, 399, 400].map(cfg.validateStatus), [false, true, true, false, false, false])
+        })
+
+        it('signal is handed to axios only when it is given', async function() {
+            for (let opt of [undefined, {}, { signal: undefined }, { signal: null }]) {
+                assert.strict.deepEqual('signal' in (await capture(opt)), false)
+            }
+            let ac = new AbortController()
+            assert.ok((await capture({ signal: ac.signal })).signal === ac.signal)
         })
 
         it('valid values are used (numeric strings are converted)', async function() {

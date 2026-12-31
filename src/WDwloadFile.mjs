@@ -327,7 +327,7 @@ function maskErr(err, url, headers, res) {
  * @param {Number} [opt.timeout=300000] 輸入逾時毫秒數，須為0至2147483647之數字(0為不逾時)，無效則用預設，預設300000(5分鐘)
  * @param {Number} [opt.maxRedirects=5] 輸入最多跟隨轉址次數，須為非負整數(0為不跟隨，回應為3xx時reject)，無效則用預設，預設5
  * @param {Object} [opt.headers={}] 輸入請求標頭，須為一般物件或AxiosHeaders(含其他axios副本建立者)，無效則用預設，預設{}
- * @param {AbortSignal} [opt.signal=null] 輸入取消下載用之AbortSignal，給了而非AbortSignal者reject 'invalid opt.signal: must be an AbortSignal'，預設null
+ * @param {AbortSignal} [opt.signal=null] 輸入取消下載用之AbortSignal，給了而非AbortSignal者reject 'invalid opt.signal: must be an AbortSignal'，未給(null、undefined)者不傳signal給axios，故以src使用時axios.defaults.signal照常生效(由其取消者reject axios之取消錯誤)，預設null
  * @param {Boolean} [opt.debug=false] 輸入是否輸出opt非預期輸入之警告，須恰為true才生效，預設false
  * @param {Function} [opt.funLog=null] 輸入警告輸出函數，格式為(msg, { fn, reason, key })，funProg失敗之訊息另帶第3引數為移除憑證後之原錯誤，未給則用console.warn，預設null
  * @returns {Promise} 回傳Promise，resolve回傳'ok'，reject回傳錯誤訊息字串或錯誤物件
@@ -446,12 +446,15 @@ async function WDwloadFile(url, fp, opt = {}) {
             timeout,
             maxRedirects,
             headers,
-            signal,
+            ...(signal ? { signal } : {}), //未給者不帶此鍵: 給null會蓋掉axios.defaults.signal
             validateStatus: s => s >= 200 && s < 300,
         })
     }
     catch (err) {
+
+        //已中止者以signal之reason落定, 錯誤不交出, 故其所帶之回應(非2xx)須於此釋放; 未中止者之回應本體隨錯誤交給呼叫端讀取, 不釋放
         if (signal?.aborted) {
+            readAll([() => releaseBody(err.response)])
             return Promise.reject(signal.reason)
         }
         throw maskErr(err, url, headers, null)
