@@ -6,7 +6,7 @@
 
 - **為何**:①進度回調為使用端之函數,其拋錯或回傳被拒之 Promise 不應決定下載之成敗,也不應成為未捕捉例外;②下載為非同步,期間工作目錄可能改變,存檔位置須於呼叫當下固定;③`\` 於 POSIX 為檔名之一般字元,上層資料夾與暫存檔前綴須依執行平台取得;④可於請求前判定必然失敗者,不應下載完才拒;⑤遮蔽清單須涵蓋本次請求實際採用之帳密,不論由何處設定.
 - **規則**(實作於`src/WDwloadFile.mjs`;使用者可見變化記於 README〈Breaking changes〉之 After 1.0.94):
-  1. **`funProg` 一律經 wsemi `evEmit(ev, 'prog', args, { funError })` 呼叫**,本套件不自寫攔截:同步拋出任何值(含 `null`、`undefined`、`''`、`0`、`false`)與回傳之 Promise 被拒皆接住,其後之回報照常,成功者一律 resolve `'ok'`.呼叫處只有 `emitProg` 1 處,傳輸中(經 `throttle`,含由計時器觸發之尾端)與最後一次共用.引數固定為 `(prog, nn, na)`,不帶 `this`.傳輸中之回報節流為每 1000 毫秒 1 次(首次立即,其後以最新之計數);`(100, nn, nn)` 為最後一次,尚在等候之節流回報於完成與失敗時皆取消.
+  1. **`funProg` 一律經 wsemi `evEmit(ev, 'prog', args, { funError })` 呼叫**,本套件不自寫攔截:同步拋出任何值(含 `null`、`undefined`、`''`、`0`、`false`)與回傳之 Promise 被拒皆接住,其後之回報照常,成功者一律 resolve `'ok'`.呼叫處只有 `emitProg` 1 處,傳輸中(經 `throttle`,含由計時器觸發之尾端)與最後一次共用.引數固定為 `(prog, nn, na)`,不帶 `this`.傳輸中之回報節流為每 1000 毫秒 1 次(首次立即,其後以最新之計數);`(100, nn, nn)` 為最後一次.尚在等候之節流回報:全部位元組寫完者於取代 `fp` 之前送出(`flush`;使用端以該次計數決定取消者仍來得及),失敗者取消.
   2. **失敗之輸出**:每次下載只輸出第 1 次,固定訊息 `[w-dwload-file WDwloadFile] opt.funProg threw or rejected: …`,安全摘要 `{ fn, reason: 'failed', key: 'funProg' }`,原錯誤以 `getDiag` 遮蔽本次請求之憑證後為第 3 引數;出口為 `opt.funLog`,未給則 `console.warn`;不受 `opt.debug` 限制(屬執行期之失敗,不是 `opt` 之非預期輸入).`funLog` 自身之失敗亦不影響下載.
   3. **進度之總量**只收 `content-length` 符合 `/^[0-9]+$/` 且 `Number.isSafeInteger`、大於 0 者;且資料流須為 Node 之原始回應.其餘(含 fetch 等其他 adapter)為總量未知,傳輸中為 `(0, nn, 0)`.fetch adapter 無從確認內容是否已由執行環境解壓,故不採其 `content-length`.
   4. **`fp` 於入口同步定為絕對路徑**(`absPathOf`),其後之檢查、上層資料夾、暫存檔、改名一律用 `fpAbs`,不得再用 `fp`.Windows 用 `path.resolve`;其他平台只接上工作目錄、不收合 `..`(系統先解開連結才處理 `..`,收合會改變落點).工作目錄已不存在者 reject `invalid fp: must be under a folder`.
@@ -21,13 +21,13 @@
      - 每個 `?` 之後(查詢段與片段內)各為一段查詢字串,其值全部列入.
      - 值之種類(數字、包裝字串等)與長度門檻由 `getDiagSecrets` 判定,本套件不自寫;任一來源讀取拋錯者只略過該項(`readAll`),其餘照列;網址或設定之帳密推不出來時整體失敗即關,回 `Error('***')`.
      - 環境變數之代理帳密、轉址網址之帳密不進入錯誤值(實測),不列.
-  10. **放棄回應時一併結束請求**(`releaseBody`:`res.data` 之 `destroy()` 或 `cancel()`,另 `res.request.destroy()`):axios 設有 `maxContentLength` 時,回應本體外另包一層串流,只銷毀該層不會結束尚未開始讀取之連線.
+  10. **放棄回應時一併結束請求**(`releaseBody`:`res.data` 之 `destroy()` 或 `cancel()`,另 `res.request.destroy()`):axios 設有 `maxContentLength` 時,回應本體外另包一層串流,只銷毀該層不會結束尚未開始讀取之連線.兩步以 `readAll` 各自隔離:任一步拋錯者,另一步、刪除暫存檔與交出原錯誤皆照常.
 - **站點全集與盤點指令**(2026-12-29 實跑,略去 JSDoc 與註解列;`src` 只有 1 檔):
 
 | 指令 | 站點 | 判準 |
 |---|---|---|
 | `Grep "funProg\(" src` | 1:`ev.on('prog', …)` 內 | 直接呼叫 `funProg` 只准此處 |
-| `Grep "emitProg\(\|emitProgThrottle" src` | 建立 1、呼叫 1、`cancel` 2(失敗、完成)、最後一次 1 | 全部已套 |
+| `Grep "emitProg\(\|emitProgThrottle" src` | 建立 1、呼叫 1、`flush` 1(取代 `fp` 之前)、`cancel` 2(失敗、完成)、最後一次 1 | 全部已套 |
 | `Grep "fpAbs" src` | 宣告與賦值 2、使用 5(`fsChkFileTarget`、`isReadonly`、`path.dirname`、`tmpPathOf`、`fsRenameFileSafe`) | 主函數內 `fp` 只准用於 `chkPath` 與 `absPathOf` |
 | `Grep "process\.cwd\|getPathParent" src` | 1:`absPathOf` | `getPathParent` 應 0 |
 | `Grep "Promise\.reject\(\|throw " src` | 固定詞彙 8(`url` 2、`fp` 4、建夾 1、檔案步驟 1)、外來錯誤 2(`axios.get`、`pipeline`) | 外來錯誤皆經 `maskErr` |

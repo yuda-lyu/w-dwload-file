@@ -6,6 +6,8 @@ import crypto from 'crypto'
 import assert from 'assert'
 import util from 'util'
 import { Readable } from 'stream'
+import streams from 'stream/promises'
+import { syncBuiltinESMExports } from 'module'
 import { getEventListeners } from 'events'
 import { mock } from 'node:test'
 import axios from 'axios'
@@ -2477,14 +2479,14 @@ describe('api-WDwloadFile', function() {
                 mock.timers.tick(1)
                 assert.strict.deepEqual(calls.slice(1), [[49.5, 4, 8]])
 
-                //最後一塊之回報仍在等候時下載完成: 只回報完成, 其後不再有回報
+                //最後一塊之回報仍在等候時下載完成: 先送出該回報(取代fp之前)再回報完成, 其後不再有回報
                 mock.timers.tick(1000)
                 res.write('ef')
                 await until(() => calls.length >= 3, 'the report of the 4th piece')
                 res.end('gh')
                 assert.strict.deepEqual(await pm, { ok: true, value: 'ok' })
                 mock.timers.tick(5000)
-                assert.strict.deepEqual(calls.slice(2), [[74.25, 6, 8], [100, 8, 8]])
+                assert.strict.deepEqual(calls.slice(2), [[74.25, 6, 8], [99, 8, 8], [100, 8, 8]])
             }
             finally {
                 mock.timers.reset()
@@ -2496,6 +2498,52 @@ describe('api-WDwloadFile', function() {
 
 
     describe('no progress report after a failure (§2)', function() {
+
+        it('a response whose destroy() throws: the own error is rejected, the temporary file is removed and the other step still runs', async function() {
+            for (let bad of ['request', 'data']) {
+                let steps = []
+                let body = new Readable({ read() {} })
+                body.push('partial')
+                let org = body.destroy
+                let request = {
+                    destroy() {
+                        steps.push('request')
+                        if (bad === 'request') {
+                            throw new Error('request cleanup failed')
+                        }
+                    },
+                }
+                let fp = mkOld(`destroyThrows-${bad}`)
+                let old = axios.defaults.adapter
+                axios.defaults.adapter = async (config) => ({ data: body, status: 200, statusText: 'OK', headers: {}, config, request })
+                try {
+                    let pm = settle(WDwloadFile('http://127.0.0.1:1/a.bin', fp, {
+                        funProg: () => {
+
+                            //收到第1塊後傳輸中斷; 其後由本套件呼叫之destroy()才換為會拋錯者
+                            setImmediate(() => {
+                                org.call(body, new Error('transfer interrupted'))
+                                body.destroy = () => {
+                                    steps.push('data')
+                                    if (bad === 'data') {
+                                        throw new Error('data cleanup failed')
+                                    }
+                                }
+                            })
+                        },
+                    }))
+                    let r = await pm
+                    assert.strict.deepEqual([r.ok, r.err?.message], [false, 'transfer interrupted'], bad)
+                }
+                finally {
+                    axios.defaults.adapter = old
+                    body.destroy = org
+                }
+                assert.strict.deepEqual(steps, ['data', 'request'], bad)
+                assertOld(fp)
+                assert.strict.deepEqual(names(fp), ['abc.bin'], bad)
+            }
+        })
 
         it('the throttled trailing call is cancelled when the download fails', async function() {
             let url = server.urls.cut
@@ -2676,6 +2724,68 @@ describe('api-WDwloadFile', function() {
             assertOld(fp)
             assert.strict.deepEqual(names(fp), ['abc.bin'])
             assert.strict.deepEqual(listeners(ac.signal), 0)
+        })
+
+        it('the report held back by the throttle comes before fp is replaced: aborted in it, or between the last byte and the replacement, the old file is kept', async function() {
+
+            //runBy, 以自訂adapter給回應本體(各塊於1秒內傳完)
+            let runBy = async (name, pieces, ac, funProg) => {
+                let fp = mkOld(name)
+                let old = axios.defaults.adapter
+                axios.defaults.adapter = async (config) => ({ data: Readable.from(pieces.map((s) => Buffer.from(s))), status: 200, statusText: 'OK', headers: {}, config, request: {} })
+                try {
+                    return { fp, r: await settle(WDwloadFile('http://127.0.0.1:1/a.bin', fp, { signal: ac.signal, funProg })) }
+                }
+                finally {
+                    axios.defaults.adapter = old
+                }
+            }
+
+            //大小限制(README之範例): 逾限之塊落在節流期間, 仍於取代fp之前回報
+            for (let [limit, bOver] of [[2, true], [3, false]]) {
+                let ac = new AbortController()
+                let calls = []
+                let { fp, r } = await runBy(`signalLimit-${limit}`, ['a', 'bc'], ac, (prog, nn) => {
+                    calls.push([prog, nn])
+                    if (nn > limit) {
+                        ac.abort('too large')
+                    }
+                })
+                if (bOver) {
+                    assert.strict.deepEqual([r, calls], [{ ok: false, err: 'too large' }, [[0, 1], [0, 3]]])
+                    assertOld(fp)
+                }
+                else {
+                    assert.strict.deepEqual([r, calls], [{ ok: true, value: 'ok' }, [[0, 1], [0, 3], [100, 3]]])
+                    assert.strict.deepEqual(fs.readFileSync(fp, 'utf8'), 'abc')
+                }
+                assert.strict.deepEqual(names(fp), ['abc.bin'])
+                assert.strict.deepEqual(listeners(ac.signal), 0)
+            }
+
+            //各塊皆已寫入(pipeline已完成, 其後不再理會signal)而尚未取代fp時中止: 以替身使中止恰排在完成之後
+            let { pipeline } = streams
+            let ac = new AbortController()
+            let n = 0
+            streams.pipeline = (...args) => {
+                let pm = pipeline(...args)
+                pm.then(() => {
+                    n++
+                    ac.abort('stop')
+                }, () => {})
+                return pm
+            }
+            syncBuiltinESMExports()
+            try {
+                let { fp, r } = await runBy('signalGap', ['new'], ac)
+                assert.strict.deepEqual([n, r], [1, { ok: false, err: 'stop' }])
+                assertOld(fp)
+                assert.strict.deepEqual(names(fp), ['abc.bin'])
+            }
+            finally {
+                streams.pipeline = pipeline
+                syncBuiltinESMExports()
+            }
         })
 
         it('a signal shared by several downloads: one abort cancels those still running, a finished one keeps its file, no listener is left', async function() {

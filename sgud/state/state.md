@@ -11,7 +11,7 @@
 | 檔 | 內容 |
 |---|---|
 | `test/WDwloadFile.test.mjs`(僅 Windows 執行,既有閘門) | R1:`download`(樣本由本機服務供應、axios 對外請求一律經不通代理;斷言大小 140769、回傳 `'ok'`、sha256 同樣本、本機服務只收到 1 次 `GET /video/aigen.mp4`)、`download funProg`(末次回報 `(100, 140769, 140769)`;100% 前至少 1 次回報、進度值＝已下載量/總量×99、已下載量遞增、次數不超過耗時整秒數＋2) |
-| `test/api-WDwloadFile.test.mjs`(119 案,其中 1 案於無權限建立符號連結之環境 pending) | R2~R5:無長度、壓縮與無效 `content-length` 之進度(5)、傳輸失敗不動既有檔且無暫存檔殘留與取代行為(12)、`funProg` 不影響下載(7:拋出各種值與被拒之 Promise、最後一次、節流尾端、輸出一次且遮蔽、`funLog` 自身失敗、引數)、`fp` 於呼叫當下定位與依平台取上層資料夾(5:傳輸中改變工作目錄、工作目錄已不存在、POSIX 與正斜線 UNC〔替身〕、唯讀檔)、`fp` 請求前先驗與資料夾建立(20)、上層為連結(3,junction)、暫存檔同資料夾／唯一／`.tmp`(3)、拒絕值不含憑證(39:請求標頭、網址帳密與全部查詢參數值之各種寫法與各來源、axios 設定、轉址各站、攔截器改寫、`Set-Cookie`、推不出時回 `Error('***')`、身分不變、錯誤本文仍可讀;其中數案以 fetch adapter 執行)、轉址與狀態碼(4)、節流間隔與完成後不再回報(1,假時鐘)、失敗後無進度回報(1,含 1.2 秒否定觀察窗)、以 `opt.signal` 取消(10:呼叫前、回應前、傳輸中〔http 與 fetch adapter 各一〕、於 `funProg` 內、adapter 不理會 signal、多個下載共用、404 而連線保持開啟、錯誤不帶可讀之回應、未給時 `axios.defaults.signal` 生效、無效值)、`opt` 讀取(9,含讀取次序與 `signal` 鍵) |
+| `test/api-WDwloadFile.test.mjs`(121 案,其中 1 案於無權限建立符號連結之環境 pending) | R2~R5:無長度、壓縮與無效 `content-length` 之進度(5)、傳輸失敗不動既有檔且無暫存檔殘留與取代行為(13,含釋放回應時拋錯者仍交出原錯誤並清理)、`funProg` 不影響下載(7:拋出各種值與被拒之 Promise、最後一次、節流尾端、輸出一次且遮蔽、`funLog` 自身失敗、引數)、`fp` 於呼叫當下定位與依平台取上層資料夾(5:傳輸中改變工作目錄、工作目錄已不存在、POSIX 與正斜線 UNC〔替身〕、唯讀檔)、`fp` 請求前先驗與資料夾建立(20)、上層為連結(3,junction)、暫存檔同資料夾／唯一／`.tmp`(3)、拒絕值不含憑證(39:請求標頭、網址帳密與全部查詢參數值之各種寫法與各來源、axios 設定、轉址各站、攔截器改寫、`Set-Cookie`、推不出時回 `Error('***')`、身分不變、錯誤本文仍可讀;其中數案以 fetch adapter 執行)、轉址與狀態碼(4)、節流間隔與完成後不再回報(1,假時鐘)、失敗後無進度回報(1,含 1.2 秒否定觀察窗)、以 `opt.signal` 取消(11:取代 `fp` 之前之最後一次回報內與其後之空檔、呼叫前、回應前、傳輸中〔http 與 fetch adapter 各一〕、於 `funProg` 內、adapter 不理會 signal、多個下載共用、404 而連線保持開啟、錯誤不帶可讀之回應、未給時 `axios.defaults.signal` 生效、無效值)、`opt` 讀取(9,含讀取次序與 `signal` 鍵) |
 | `test/api-sampleServer.test.mjs`(10 案) | R1:夾具逐位元同原檔(大小、sha256 釘住)、本機服務只綁 127.0.0.1／GET／HEAD／404／405／請求紀錄／關閉釋放埠／不寫死埠、`isolateExternal`(axios 之 http 與 https 對外請求被不通代理拒絕且本機直連、還原含原無值者);R2:缺陷重現路徑(`nolen`、`gzip`、`redirect`、`hop`、`status`、`bytes`)、中斷線路徑(`cut`)、閘門(`gate`、`armGate`〔`reached`、`release`、`closed`〕、`close()` 釋放);R3:`/cookie/<狀態碼>`(帶 `Set-Cookie`) |
 | `test/unit-testNetworkGuard.test.mjs`(5 案) | R1:靜態掃描——掃描範圍不為空(含 `api-WDwloadFile.test.mjs`)、測試與工具無 CDN 網域、無非本機網址、真跑 `WDwloadFile(` 之測試檔(`WDwloadFile.test.mjs`、`api-WDwloadFile.test.mjs`)皆接上本機服務與隔離、夾具存在、README〈測試之網路需求〉 |
 | `test/tools/sampleServer.mjs`、`test/tools/errText.mjs`、`test/fixtures/aigen.mp4` | R1、R2:共用夾具(本機樣本服務與缺陷重現路徑、`isolateExternal`、樣本之大小與雜湊常數)、`errText`(預期成功之下載於非預期 reject 時,只丟摘要文字,避免 `AxiosError` 之循環結構使 mocha JSON 報告消失)與樣本(138 KB,與 jsDelivr 上之檔逐位元相同) |
@@ -34,6 +34,10 @@
 
 ## 最近一次驗證
 
+- 2027-01-01(外審發現之修正輪,規則 R4 規則 1、10 與 R5 規則 3;晚於 1.0.96;改 `src/WDwloadFile.mjs`、主測試檔、README、規則帳本;wsemi 1.9.135、axios 1.23.0):
+  - 釋放回應之兩步各自隔離:任一步拋錯者,另一步、刪除暫存檔與交出原錯誤皆照常.
+  - 取代 `fp` 之前先送出節流中之最後一次回報,再判是否已取消;使用端由該回報決定取消者(如限制大小)仍保留既有檔.
+  - 全套 `npm test`(經測試鎖)**137 passing、1 pending、0 failing**;修前程式跑新測試為 3 紅.
 - 2026-12-31(fe1940,外審發現之修正輪,規則 R5;`package.json` 為 1.0.95;改 `src/WDwloadFile.mjs`、主測試檔、README、規則帳本):
   - 請求階段失敗而已中止者先釋放所帶之回應;未給 `opt.signal` 者不帶 `signal` 鍵給 axios.
   - 全套 `npm test`(經測試鎖)**135 passing、1 pending、0 failing**.

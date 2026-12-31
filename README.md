@@ -130,7 +130,7 @@ test()
 
 - **進度之總量**:只有 Node 之 http adapter、內容未經傳輸中解壓且 `content-length` 有效(純十進位數字、大於 0 之安全整數)者,傳輸中才有總量;其餘(缺標頭、壓縮回應、axios 採 fetch 等其他 adapter)傳輸中之 `prog` 與 `na` 皆為 0.完成時固定回報 `(100, nn, nn)`.
 - **`funProg` 不影響下載**:其拋錯或回傳之 Promise 被拒時,下載與其後之回報照常,故不能以拋錯中止下載(取消用 `opt.signal`);每次下載只輸出第 1 次之失敗(`opt.funLog`,未給則 `console.warn`).
-- **取消下載**:給 `opt.signal`(`AbortSignal`),於取代 `fp` 之前中止即取消:釋放連線、清除暫存檔、不再回報進度、`fp` 原有之檔案不變,reject 值為該 signal 之 `reason`.呼叫時已中止者不發出請求、不建立資料夾;`fp` 已被取代之後才中止者不影響結果.給了而非 `AbortSignal` 者拒收.可於 `funProg` 內呼叫 `abort()`:
+- **取消下載**:給 `opt.signal`(`AbortSignal`),於取代 `fp` 之前中止即取消:釋放連線、清除暫存檔、不再回報進度、`fp` 原有之檔案不變,reject 值為該 signal 之 `reason`.呼叫時已中止者不發出請求、不建立資料夾;`fp` 已被取代之後才中止者不影響結果.給了而非 `AbortSignal` 者拒收.可於 `funProg` 內呼叫 `abort()`:傳輸中之回報每 1000 毫秒至多 1 次,全部收完而尚有未送出之回報時,於取代 `fp` 之前送出,故下例對 1 秒內傳完之檔案亦有效:
 
   ```js
   let ac = new AbortController()
@@ -141,7 +141,7 @@ test()
   }
   await WDwloadFile(url, fp, { signal: ac.signal, funProg }) //超過100MB者reject上列之Error
   ```
-- **應用程式之 axios 全域設定**:以原始碼 `src/WDwloadFile.mjs` 使用且與應用程式共用同一份 axios 者,`axios.defaults`(含 `axios.defaults.signal`)與攔截器對下載生效;本函數自行指定之項目(`timeout`、`maxRedirects`、`headers`、回應型別、可接受之狀態碼,以及有給之 `opt.signal`)以本函數者為準.以發布檔 `dist` 使用者,`dist` 自帶一份 axios,應用程式之 `axios.defaults` 與攔截器皆不作用,要取消下載請用 `opt.signal`.
+- **應用程式之 axios 全域設定**:以原始碼 `src/WDwloadFile.mjs` 使用且與應用程式共用同一份 axios 者,`axios.defaults`(含 `axios.defaults.signal`)與攔截器對下載生效;本函數自行指定之項目(`timeout`、`maxRedirects`、`headers`、回應型別、可接受之狀態碼,以及有給之 `opt.signal`)以本函數者為準.以 `axios.defaults.signal` 能否中止,由所用之 adapter 決定;要確定可取消者用 `opt.signal`.以發布檔 `dist` 使用者,`dist` 自帶一份 axios,應用程式之 `axios.defaults` 與攔截器皆不作用,要取消下載請用 `opt.signal`.
 - **請求前即拒收之 `fp`**:字面不是可寫入之檔案路徑、檔名過長、既存資料夾、失效或循環之連結、特殊檔、上層不是資料夾、取不到狀態,以及 Windows 上帶唯讀屬性之既有檔.資料夾權限、磁碟空間與檔案是否被占用不在請求前檢查;已被他程式開著,或於下載期間才被占用、改為唯讀者,於下載完成後之存檔步驟拒絕(`failed to save the file to fp`),原有檔案不變.
 - **相對路徑之 `fp`** 於呼叫當下即依工作目錄定位,其後改變工作目錄不影響存檔位置.
 
@@ -192,6 +192,11 @@ test()
 ### After 1.0.95
 - **`axios.defaults.signal` applies when `opt.signal` is not given** (when `src` is used with the axios of the application): `signal` is handed to axios only when `opt.signal` is given. Aborting the signal of `axios.defaults` cancels the download, and the call rejects with the cancellation error of axios (`code` is `ERR_CANCELED`); a signal given as `opt.signal` takes its place. To keep a download from being cancelled by the signal of `axios.defaults`, pass an `opt.signal` of its own. The built `dist` is not affected: it has its own copy of axios, so `axios.defaults` of the application does not apply to it.
 - **Aborting `opt.signal` while a non-2xx response is being rejected releases that response**: the call rejects with `signal.reason` and the connection is closed (with the fetch adapter of axios it may stay open until the server sends more data or ends the response). When the call has not been aborted, a non-2xx response is handed over with a readable `response.data` as before.
+
+### After 1.0.96
+- **A progress report that the throttle is still holding back is now sent before `fp` is replaced**: when all bytes have arrived and the last pieces have not been reported yet, `funProg` is called once more with the complete count (`prog` is at most 99, or 0 when the total is unknown), then `fp` is replaced, then the final `(100, nn, nn)` follows. Previously that report was dropped, so a size limit checked in `funProg` could be missed by a download that finished within a second. If you count the calls of `funProg`, expect one more.
+- **Aborting `opt.signal` after the last byte has been written but before `fp` is replaced** now cancels the download as documented (previously the file was replaced and the call resolved).
+- **A response object whose `destroy()` throws** (a custom axios adapter) no longer hides the error of the download nor leaves the temporary file behind.
 
 ## Documentation
 To view documentation or get support, visit [docs](https://yuda-lyu.github.io/w-dwload-file/global.html).

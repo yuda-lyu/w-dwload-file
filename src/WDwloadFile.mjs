@@ -233,17 +233,24 @@ function keepBody(err, masked) {
 
 //releaseBody, 放棄回應以釋放連線: Node串流(http adapter)以destroy(), Web ReadableStream(fetch adapter)以cancel(); 已被讀取端鎖定之串流由讀取端取消, 此處之拒絕略過
 //Node另結束請求: axios設有maxContentLength時回應本體外另包一層串流, 尚未開始讀取者只銷毀該層不會結束連線
+//兩步各自隔離: 任一步拋錯(自訂adapter所給者)不影響另一步, 亦不影響呼叫處其後之清理與原錯誤
 function releaseBody(res) {
-    let data = res?.data
-    if (isfun(data?.destroy)) {
-        data.destroy()
-    }
-    else if (isfun(data?.cancel)) {
-        data.cancel().catch(() => {})
-    }
-    if (isfun(res?.request?.destroy)) {
-        res.request.destroy()
-    }
+    readAll([
+        () => {
+            let data = res?.data
+            if (isfun(data?.destroy)) {
+                data.destroy()
+            }
+            else if (isfun(data?.cancel)) {
+                data.cancel().catch(() => {})
+            }
+        },
+        () => {
+            if (isfun(res?.request?.destroy)) {
+                res.request.destroy()
+            }
+        },
+    ])
 }
 
 
@@ -317,7 +324,7 @@ function maskErr(err, url, headers, res) {
  *
  * 取消(opt.signal)：給了AbortSignal者，於取代fp之前中止即取消下載：釋放連線、清除暫存檔、不再回報進度、fp原有之檔案不變，reject值為該signal之reason(原值，abort()未給者為AbortError)；呼叫時已中止者不發出請求、不建立資料夾。fp已被取代之後(含最後一次回報內)才中止者不影響結果。
  *
- * 進度回報(opt.funProg)：只有Node之http adapter、內容未經傳輸中解壓且content-length有效(純十進位數字、大於0之安全整數)者有總量，prog為已下載量/總量x99(最高99%)，na為總量；其餘(缺標頭、標頭無效、回應經解壓、axios採fetch等其他adapter)總量未知，prog恆為0、na為0；完成後固定回報(100, 已下載量, 已下載量)，此最後一次回報發生於fp已被取代之後；失敗時不再回報(含已排程之節流呼叫)。
+ * 進度回報(opt.funProg)：只有Node之http adapter、內容未經傳輸中解壓且content-length有效(純十進位數字、大於0之安全整數)者有總量，prog為已下載量/總量x99(最高99%)，na為總量；其餘(缺標頭、標頭無效、回應經解壓、axios採fetch等其他adapter)總量未知，prog恆為0、na為0；傳輸中之回報每1000毫秒至多1次，全部收完時若有尚未送出者，於取代fp之前送出；完成後固定回報(100, 已下載量, 已下載量)，此最後一次回報發生於fp已被取代之後；失敗時不再回報(含已排程之節流呼叫)。
  * funProg不影響下載：其拋出任何值或回傳之Promise被拒時，下載與其後之回報照常，成功時仍resolve 'ok'，故不能以拋錯中止下載(要中止用opt.signal)；每次下載只輸出第1次之失敗(固定訊息，附移除本次請求憑證後之原錯誤)，不需opt.debug，輸出至opt.funLog，未給則用console.warn。
  *
  * @param {String} url 輸入檔案網址字串，須為非空字串；帶帳密段(使用者:密碼@)者須帶方案(如https://)
@@ -524,6 +531,10 @@ async function WDwloadFile(url, fp, opt = {}) {
             ws, //寫入暫存檔
             signal ? { signal } : {} //中止時銷毀各串流(不依賴axios之adapter於回應後是否仍理會signal)
         )
+
+        //取代fp之前先送出節流中尚未送出之回報, 使用端由該回報之計數決定取消者(如限制大小)仍來得及; 其後再判是否已中止: pipeline完成後不再理會signal
+        emitProgThrottle.flush()
+        signal?.throwIfAborted()
 
         //改名取代fp(既有檔在此刻才被取代; 失敗時原檔不動)
         msgFail = MSG_SAVE

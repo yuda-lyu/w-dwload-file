@@ -64,3 +64,4 @@
 - **合成之拒收輸入**:已撤銷之 `Proxy` 讀取即拋錯,`Object.prototype.toString.call(它)` 亦拋錯,測試標籤改用明寫之標題字串,不由值推導.
 - **工具與換行**:`src/WDwloadFile.mjs`、`README.md` 於工作樹為 CRLF(索引為 LF,`autocrlf=true`、`.editorconfig` 為 crlf),Write 工具寫出 LF——改後以換行正規化腳本統一為 CRLF 再驗(`file` 顯示 CRLF);測試與 sgud 為 LF.mocha 之 JSON reporter 不印 `N passing`,`quiet-run` 會警告找不到摘要行,統計以 JSON 內 `stats` 為準.
 - **發布包配置之安裝**:本機 npm 設有新版冷卻期,`npm ci` 對鎖檔版本報 `ETARGET`(加 `--min-release-age=0` 可蓋過,鎖檔版本須與工作樹已安裝者相同),重試時又遇 npm 快取內容檔 `ENOENT`;改為把工作樹之 `node_modules` 複製進解開目錄(複本、無目錄連結,掃描確認 0 個連結)後跑全套.
+- **下載完成與取代既有檔之間仍有空檔**(2027-01-01):`pipeline` 完成後不再理會 signal,而節流中之最後一次回報原於取代之後才因完成而捨去,使用端以回報之計數限制大小者,最後一塊逾限時檔案已被取代.取代之前先 `flush` 節流、再以 `throwIfAborted` 判一次;測試以替身使中止恰排在 `pipeline` 完成之後,不靠時間.
