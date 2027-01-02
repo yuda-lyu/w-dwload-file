@@ -198,5 +198,10 @@ test()
 - **Aborting `opt.signal` after the last byte has been written but before `fp` is replaced** now cancels the download as documented (previously the file was replaced and the call resolved).
 - **A response object whose `destroy()` throws** (a custom axios adapter) no longer hides the error of the download nor leaves the temporary file behind.
 
+### After 1.0.97
+- **Cookie values that are `true`, `false` or `null` are no longer masked** in rejection values and in what `funLog` receives, like query values (previously every `true` in the error became `***`). This applies to the request header `Cookie` and to the response `Set-Cookie`; all other cookie values of at least 4 characters are masked as before. A whole `name=value` pair of the `Cookie` header that appears in an error is now replaced by one `***` (previously the name stayed readable, as in `sid=***`).
+- **Relative `fp` when the working folder was renamed or removed while the process was running** (Linux and macOS): it is now resolved against the folder the process is actually in. After a rename the file is saved in the renamed folder; after a removal the call rejects with `invalid fp: must be under a folder` before the request (previously the folder could be created again under its old path and the file saved there).
+- **A relative `fp` that starts with `\` while the working folder is `/`** (Linux and macOS) rejects with `invalid fp: must be a file path` before the request (previously it was saved as a file whose name starts with `\`). Write `./\name` or use another working folder.
+
 ## Documentation
 To view documentation or get support, visit [docs](https://yuda-lyu.github.io/w-dwload-file/global.html).

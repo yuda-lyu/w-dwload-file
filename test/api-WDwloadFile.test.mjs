@@ -2,6 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import net from 'net'
 import http from 'http'
+import cp from 'child_process'
 import crypto from 'crypto'
 import assert from 'assert'
 import util from 'util'
@@ -26,6 +27,10 @@ import { errText } from './tools/errText.mjs'
 
 //下載檔之落點(test/_tmp/<案名>/<案例>/, 由本檔之after刪除)
 let fdTmp = path.join(path.dirname(fileURLToPath(import.meta.url)), '_tmp', 'api-WDwloadFile')
+
+//子行程之工具: 呼叫後立即切換工作目錄
+let fpLateChdir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tools', 'lateChdirChild.mjs')
+let execFileAsync = util.promisify(cp.execFile)
 
 //OLD, 既有檔之內容(下載失敗時須保持原樣)
 let OLD = Buffer.from('OLD-CONTENT-must-survive-a-failed-download')
@@ -724,18 +729,46 @@ describe('api-WDwloadFile', function() {
             assert.strict.deepEqual([fs.readdirSync(fdA), fs.readdirSync(fdB)], [['abc.bin'], ['abc.bin']])
         })
 
+        //子行程內呼叫後立即切換工作目錄(其間沒有任何等待): 兩夾各有同名之既有檔, 只有呼叫當下之夾者被取代
+        for (let [key, name, fpOfA, out] of [
+            ['plain', 'a plain name', () => 'abc.bin', 'abc.bin'],
+            ['dot', '"./" in front', () => './abc.bin', 'abc.bin'],
+            ['new', 'in a folder that does not exist yet', () => 'new/abc.bin', 'new/abc.bin'],
+            ['full', 'a full path', (fdA) => path.join(fdA, 'abc.bin'), 'abc.bin'],
+        ]) {
+            it(`the working folder is changed right after the call, in a child process (${name}): the file goes to the folder at the time of the call`, async function() {
+                let fdA = fdOf(`lateChdir/${key}/A`)
+                let fdB = fdOf(`lateChdir/${key}/B`)
+                fs.mkdirSync(fdA, { recursive: true })
+                fs.mkdirSync(path.join(fdB, 'new'), { recursive: true })
+                for (let fp of [path.join(fdA, 'abc.bin'), path.join(fdB, 'abc.bin'), path.join(fdB, 'new', 'abc.bin')]) {
+                    fs.writeFileSync(fp, OLD)
+                }
+                let r = await execFileAsync(process.execPath, [fpLateChdir, server.urls.mp4, fdA, fdB, fpOfA(fdA)], { timeout: 60000, windowsHide: true })
+                assert.strict.deepEqual(JSON.parse(r.stdout), { ok: 'ok' })
+                assert.strict.deepEqual(sha256(fs.readFileSync(path.join(fdA, out))), SAMPLE.sha256)
+                assertOld(path.join(fdB, 'abc.bin'))
+                assertOld(path.join(fdB, 'new', 'abc.bin'))
+                assert.strict.deepEqual(fs.readdirSync(fdB, { recursive: true }).length, 3, 'nothing is added to the other folder')
+            })
+        }
+
         it('a relative fp while the working folder is gone rejects with a fixed message before the request', async function() {
             let fp = path.relative(process.cwd(), path.join(fdOf('cwdGone'), 'abc.bin')) //未擋下時亦只寫入測試暫存夾
             let cwd = process.cwd
-            process.cwd = () => {
+            let native = fs.realpathSync.native
+            let gone = () => {
                 throw Object.assign(new Error('ENOENT: no such file or directory, uv_cwd'), { code: 'ENOENT' })
             }
+            process.cwd = gone
+            fs.realpathSync.native = gone //Windows以外之平台以此取工作目錄
             let r = null
             try {
                 r = await settle(WDwloadFile(server.urls.mp4, fp))
             }
             finally {
                 process.cwd = cwd
+                fs.realpathSync.native = native
             }
             assert.strict.deepEqual(r, { ok: false, err: 'invalid fp: must be under a folder' })
             assert.strict.deepEqual(server.requests.length, 0, 'no request should be sent')
@@ -770,6 +803,10 @@ describe('api-WDwloadFile', function() {
                     opens.push(p)
                     throw new Error('stop here')
                 },
+                //Windows以外之平台以realpathSync.native('.')取工作目錄
+                realpathSync: Object.assign(() => {
+                    throw new Error('unexpected fs.realpathSync')
+                }, { native: () => cwdPosix }),
             }
             let saved = {}
             for (let k of Object.keys(fs)) {
@@ -819,7 +856,8 @@ describe('api-WDwloadFile', function() {
                 ['absolute, ".." kept as written', '/w/link/../c.txt', ['/', '/w', '/w/link'], [], [], /^\/w\/link\/\.\.\/c\.txt\.\d+\.\w{8}\.tmp$/],
                 ['plain name', 'c.txt', ['/', '/w'], [], [], /^\/w\/c\.txt\.\d+\.\w{8}\.tmp$/],
                 ['the working folder is the root', 'c.txt', ['/'], [], [], /^\/(?:\.\/)?c\.txt\.\d+\.\w{8}\.tmp$/, '/'],
-                ['the working folder is the root, name starts with "\\"', '\\b.txt', ['/'], [], [], /^\/(?:\.\/)?_b\.txt\.\d+\.\w{8}\.tmp$/, '/'],
+                ['the working folder is the root, "./" before a name that starts with "\\"', './\\b.txt', ['/'], [], [], /^\/\.\/_b\.txt\.\d+\.\w{8}\.tmp$/, '/'],
+                ['a name that starts with "\\"', '\\b.txt', ['/', '/w'], [], [], /^\/w\/_b\.txt\.\d+\.\w{8}\.tmp$/],
             ]
             for (let [title, fp, dirs, files, mkdirs, re, cwdPosix] of cases) {
                 let t = await withFakeFs({ dirs, files, posix: true, cwdPosix }, fp)
@@ -827,6 +865,10 @@ describe('api-WDwloadFile', function() {
                 assert.strict.deepEqual(t.mkdirs, mkdirs, title)
                 assert.ok(t.opens.length === 1 && re.test(t.opens[0]), `${title}: ${t.opens}`)
             }
+
+            //工作目錄為根而檔名以反斜線起首: 接成之'/\b.txt'同網路路徑之寫法, 不收
+            let t = await withFakeFs({ dirs: ['/'], posix: true, cwdPosix: '/' }, '\\b.txt')
+            assert.strict.deepEqual(t, { r: { ok: false, err: 'invalid fp: must be a file path' }, mkdirs: [], opens: [] })
         })
 
         it('a UNC path written with "/" (Windows, by stand-in): the folder of fp is path.win32.dirname of it, not created when it exists', async function() {
@@ -839,8 +881,8 @@ describe('api-WDwloadFile', function() {
             for (let [dirs, mkdirs] of [[['//wdf-fake/share', fd], []], [['//wdf-fake/share'], [fd]]]) {
                 let t = await withFakeFs({ dirs }, fp)
                 assert.strict.deepEqual(t.r, { ok: false, err: 'failed to create the temporary file' })
-                assert.strict.deepEqual(t.mkdirs, mkdirs)
-                assert.strict.deepEqual(t.opens.map((v) => path.win32.dirname(v)), [fd])
+                assert.strict.deepEqual(t.mkdirs.map((v) => path.win32.resolve(v)), mkdirs) //兩種分隔字元之寫法為同一夾
+                assert.strict.deepEqual(t.opens.map((v) => path.win32.dirname(path.win32.resolve(v))), [fd])
             }
         })
 
@@ -1538,6 +1580,32 @@ describe('api-WDwloadFile', function() {
             }
             finally {
                 delete axios.defaults.headers.common['X-Api-Key']
+            }
+        })
+
+        it('cookie values that are true, false or null stay readable; every other value of a Cookie header is masked, including short percent-encoded ones and pairs named like a Set-Cookie attribute', async function() {
+            let opt = { headers: { 'Cookie': 'a=true; b=FALSE; c=null; d=%41%42; path=/ck-app9; e="CKE-j8k9l0"; f=q7; g="%45%46"; h=x y' } }
+            let message = 'a [true] b [FALSE] c [null] d [%41%42] p [/ck-app9] e [CKE-j8k9l0] f [q7] g [%45%46] h [x%20y] pair [path=/ck-app9]'
+            let want = 'a [true] b [FALSE] c [null] d [***] p [***] e [***] f [q7] g [***] h [***] pair [***]'
+            assert.strict.deepEqual((await failIn('transfer', server.urls.mp4, message, opt)).message, want)
+
+            //交給funLog之細節不設4字元之下限(wsemi之細節清單)
+            assert.strict.deepEqual((await failIn('report', server.urls.mp4, message, opt)).message, want.replace('q7', '***'))
+        })
+
+        it('the Set-Cookie of a response: values that are true, false or null and the attributes stay readable, the other values are masked', async function() {
+            let get = axios.get
+            axios.get = async () => {
+                throw Object.assign(new Error('a [true] b [SRVB-n1m2k3] c [%43%44] path [/files-area] [/files%2Darea] domain [host.example]'), {
+                    response: { headers: { 'set-cookie': ['a=true; Path=/files-area', 'b=SRVB-n1m2k3; Domain=host.example; HttpOnly', 'c=%43%44; Path=/files%2Darea'] } },
+                })
+            }
+            try {
+                let r = await settle(WDwloadFile(server.urls.mp4, path.join(fdOf('maskSetCookieFlags'), 'abc.bin')))
+                assert.strict.deepEqual([r.ok, r.err.message], [false, 'a [true] b [***] c [***] path [/files-area] [/files%2Darea] domain [host.example]'])
+            }
+            finally {
+                axios.get = get
             }
         })
 

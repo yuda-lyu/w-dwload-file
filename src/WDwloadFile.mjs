@@ -20,6 +20,7 @@ import getDiag from 'wsemi/src/getDiag.mjs'
 import getDiagSecrets from 'wsemi/src/getDiagSecrets.mjs'
 import maskDiagErr from 'wsemi/src/maskDiagErr.mjs'
 import fsChkFileTarget from 'wsemi/src/fsChkFileTarget.mjs'
+import fsGetAbsPath from 'wsemi/src/fsGetAbsPath.mjs'
 import fsIsFolder from 'wsemi/src/fsIsFolder.mjs'
 import fsCreateFolder from 'wsemi/src/fsCreateFolder.mjs'
 import fsRenameFileSafe from 'wsemi/src/fsRenameFileSafe.mjs'
@@ -53,20 +54,6 @@ let RE_CRED_HEADER = /cookie|auth|token|secret|passw|pwd|credential|session|sign
 //isHeaders, opt.headers之檢測: 一般物件、axios之AxiosHeaders實例(類別實例, 不可用isPlainObj)、或其他axios副本(版本不同或重複安裝)之AxiosHeaders實例(以標籤'AxiosHeaders'辨識, 與axios自身之辨識一致)
 function isHeaders(v) {
     return isPlainObj(v) || v instanceof axios.AxiosHeaders || Object.prototype.toString.call(v) === '[object AxiosHeaders]'
-}
-
-
-//absPathOf, fp之絕對路徑(以呼叫當下之工作目錄), 工作目錄已不存在時拋錯
-//Windows之系統以字面收合'..', 同path.resolve; 其他平台由系統解開連結後才處理'..', 故只接上工作目錄而不收合(工作目錄為根時隔以'./', 免成為'//'開頭)
-function absPathOf(fp) {
-    if (process.platform === 'win32') {
-        return path.resolve(fp)
-    }
-    if (path.isAbsolute(fp)) {
-        return fp
-    }
-    let cwd = process.cwd()
-    return cwd === '/' ? `/./${fp}` : `${cwd}/${fp}`
 }
 
 
@@ -106,31 +93,33 @@ function readAll(gets) {
 }
 
 
-//credsOfHeaders, 標頭中之憑證值: 帶憑證名稱之標頭之各值(原值, 種類由getDiagSecrets判定, 數字與包裝字串亦收), 另含Authorization類之方案後字串與Cookie之各值(Set-Cookie只取第1組); 讀取失敗之標頭略過, 其餘照列
+//credsOfHeaders, 標頭中之秘密來源{ values, cookies }, 供getDiagSecrets: 帶憑證名稱之標頭之各值(原值, 種類由getDiagSecrets判定, 數字與包裝字串亦收)與Authorization類之方案後字串列入values, cookie類之標頭另列入cookies由其拆出各組之值; 讀取失敗之標頭略過, 其餘照列
+//Set-Cookie整串給(其後之屬性不列); Cookie沒有屬性, 逐組給, 否則名稱同屬性之組(如path=/...)被當成屬性而不列
+//cookies以解碼後之長度計, 過短者不列: 字面未滿4字元或含百分比編碼之值另列入values(以字面計)
 function credsOfHeaders(headers) {
-    let r = []
+    let values = []
+    let cookies = []
     for (let name of Object.keys(headers || {})) {
         if (!RE_CRED_HEADER.test(name)) {
             continue
         }
         for (let v of readAll([() => [headers[name]].flat()]).flat()) {
-            r.push(v)
+            values.push(v)
             let s = cstr(v)
             if (/authorization/i.test(name)) {
-                r.push(s.replace(/^\s*\S+\s+/, ''))
+                values.push(s.replace(/^\s*\S+\s+/, ''))
             }
             if (/cookie/i.test(name)) {
-                let pairs = s.split(';')
-                if (/^set-cookie$/i.test(name)) {
-                    pairs = pairs.slice(0, 1)
-                }
-                for (let p of pairs) {
-                    r.push(p.slice(p.indexOf('=') + 1).trim().replace(/^"|"$/g, ''))
-                }
+                let isSet = /^set-cookie$/i.test(name)
+                let pairs = s.split(';').map((p) => p.trim())
+                cookies.push(...(isSet ? [s] : pairs))
+                values.push(...(isSet ? pairs.slice(0, 1) : pairs)
+                    .map((p) => p.slice(p.indexOf('=') + 1).trim().replace(/^"|"$/g, ''))
+                    .filter((x) => x.length < 4 || x.includes('%')))
             }
         }
     }
-    return r
+    return { values, cookies }
 }
 
 
@@ -290,9 +279,13 @@ function secretsOf(url, headers, err, res) {
         ...ofCfgs((c) => c.headers, (c) => c.headers.common, (c) => c.headers.get),
         ...readAll([() => err.response.headers, () => res.headers]),
     ]
-    values.push(...readAll(hs.map((h) => () => credsOfHeaders(h))).flat())
+    let cookies = []
+    for (let ss of readAll(hs.map((h) => () => credsOfHeaders(h)))) {
+        values.push(...ss.values)
+        cookies.push(...ss.cookies)
+    }
 
-    return getDiagSecrets({ urls, values }, { queryValues: 'all' })
+    return getDiagSecrets({ urls, values, cookies }, { queryValues: 'all' })
 }
 
 
@@ -319,7 +312,7 @@ function maskErr(err, url, headers, res) {
  * 先寫入與fp同資料夾之暫存檔(檔名以目標檔名為前綴、每次不同、副檔名為tmp)，完整下載後才改名取代fp，故下載中斷、逾時或失敗時，fp原有之檔案不受影響且不殘留暫存檔(清除暫存檔為盡力而為，被他程序占用而刪不掉時可能殘留)；成功時fp若已存在則被取代為新檔(非就地覆寫，指向舊檔之硬連結仍保有舊內容)。fp為相對路徑者於呼叫當下即以工作目錄定出位置，其後改變工作目錄不影響存檔位置。
  * 連結：fp之上層資料夾(任一層)為指向資料夾之連結(符號連結、junction)時照常下載，為失效之連結或指向檔案之連結時reject；fp本身為指向資料夾之連結、失效或循環之連結(Windows含指向檔案之junction)時於請求前拒收，為指向檔案之符號連結時不經之寫入、下載完成後拒收。
  * 只接受2xx回應：3xx(如maxRedirects為0而未跟隨之轉址)與4xx、5xx皆reject(AxiosError，不寫檔)。
- * 失敗之reject值：本函數自行檢查之失敗(url、fp、建立資料夾、暫存檔、存檔)為固定說明字串(不含輸入值)；其餘(連線、狀態碼、傳輸中斷、逾時等)為外來之錯誤值，交出前移除本次請求之憑證(網址與axios設定之帳密(auth、baseURL、proxy)、url與轉址後網址及實際送出路徑之全部查詢參數值(每個?之後者，含片段內)、名稱帶憑證字樣之請求標頭值與回應之Set-Cookie；查詢參數值依wsemi之getDiagSecrets(queryValues: 'all')衍生(含以;分段之各段、user與password兩參數之並列形式等)，長度4以上者才取代，true、false、null除外，錯誤值中同字之其他文字亦一併取代)：無可遮且無不可檢查之內容者為原值(同一物件)，否則為同類別之副本(保留message、code、response.status與response.headers)，非2xx回應之response.data仍為可讀之串流；持有HTTP agent、socket等共用連線資源之錯誤值(Node之axios錯誤通常如此)一律為副本且該類資源呈現為'[Object]'，不帶同時進行中之其他下載之資料；無法判定可遮者時reject固定之Error('***')。
+ * 失敗之reject值：本函數自行檢查之失敗(url、fp、建立資料夾、暫存檔、存檔)為固定說明字串(不含輸入值)；其餘(連線、狀態碼、傳輸中斷、逾時等)為外來之錯誤值，交出前移除本次請求之憑證(網址與axios設定之帳密(auth、baseURL、proxy)、url與轉址後網址及實際送出路徑之全部查詢參數值(每個?之後者，含片段內)、名稱帶憑證字樣之請求標頭值與回應之Set-Cookie；查詢參數值依wsemi之getDiagSecrets(queryValues: 'all')衍生(含以;分段之各段、user與password兩參數之並列形式等)，長度4以上者才取代，查詢參數值與cookie之值為true、false、null者除外，錯誤值中同字之其他文字亦一併取代；cookie之一組(名稱=值)整組出現者連同名稱取代)：無可遮且無不可檢查之內容者為原值(同一物件)，否則為同類別之副本(保留message、code、response.status與response.headers)，非2xx回應之response.data仍為可讀之串流；持有HTTP agent、socket等共用連線資源之錯誤值(Node之axios錯誤通常如此)一律為副本且該類資源呈現為'[Object]'，不帶同時進行中之其他下載之資料；無法判定可遮者時reject固定之Error('***')。
  * url、fp無效時(含帶帳密段而無方案之url、檔名超過長度上限之fp)於發出請求之前即reject。fp之目前狀態於請求前檢查者為：本身為既存資料夾、失效或循環之連結、特殊檔，上層不是資料夾，取不到狀態，以及Windows上帶唯讀屬性之既有檔(訊息為'failed to save the file to fp')；不檢查資料夾之權限、磁碟空間與檔案是否被占用，已被他程式開著，或於下載期間才被占用、改為唯讀者，於下載完成後之存檔步驟才以同一訊息reject。opt為一般物件才讀取，各鍵給了而不合法者視為未給、改用預設(opt.debug為true時另輸出警告)。
  *
  * 取消(opt.signal)：給了AbortSignal者，於取代fp之前中止即取消下載：釋放連線、清除暫存檔、不再回報進度、fp原有之檔案不變，reject值為該signal之reason(原值，abort()未給者為AbortError)；呼叫時已中止者不發出請求、不建立資料夾。fp已被取代之後(含最後一次回報內)才中止者不影響結果。
@@ -394,12 +387,10 @@ async function WDwloadFile(url, fp, opt = {}) {
     }
 
     //fpAbs, 於呼叫當下定出絕對路徑, 其後之檢查、上層資料夾、暫存檔與改名皆用之(下載期間工作目錄改變不影響存檔位置)
-    let fpAbs = ''
-    try {
-        fpAbs = absPathOf(fp)
-    }
-    catch (err) {
-        return Promise.reject('invalid fp: must be under a folder') //工作目錄已不存在
+    //工作目錄已不存在時fsGetAbsPath回原字串, 仍為相對路徑者於此拒收, 不發出請求
+    let fpAbs = fsGetAbsPath(fp)
+    if (!path.isAbsolute(fpAbs)) {
+        return Promise.reject('invalid fp: must be under a folder')
     }
 
     //檔名長度、目前狀態(須為一般檔或不存在, 且上層為資料夾; 懸空或循環之連結、特殊檔、判不出者拒收)、唯讀(Windows)
